@@ -1,6 +1,5 @@
--- Earlier fork builds created these tables in migrations timestamped before upstream's 0051, which
--- both migrators skip on a database already past 0051. Every statement here is safe to re-run so a
--- database that did apply those earlier migrations upgrades cleanly.
+-- Databases from before the fork had its own journal already hold these tables, created by
+-- upstream-journal migrations, so every statement here is safe to re-run.
 CREATE TABLE IF NOT EXISTS "connector_agents" (
 	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
 	"connection_id" uuid NOT NULL,

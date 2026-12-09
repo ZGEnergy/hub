@@ -4,6 +4,7 @@ import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { tanstackStartCookies } from "better-auth/tanstack-start";
 import { z } from "zod";
 import * as schema from "../db/schema.js";
+import * as connectorSchema from "../paseo-connector/schema.js";
 import type { DatabaseRuntime } from "../db/runtime/index.js";
 import type { Locks } from "../db/runtime/locks/index.js";
 import { OrganizationApiKeys } from "./api-keys.js";
@@ -239,11 +240,11 @@ export function createAuthServer(options: AuthServerOptions): AuthServer {
     organization: schema.organizations,
     member: schema.members,
     invitation: schema.invitations,
-    oauthClient: schema.oauthClients,
-    oauthRefreshToken: schema.oauthRefreshTokens,
-    oauthAccessToken: schema.oauthAccessTokens,
-    oauthConsent: schema.oauthConsents,
-    jwks: schema.jwks,
+    oauthClient: connectorSchema.oauthClients,
+    oauthRefreshToken: connectorSchema.oauthRefreshTokens,
+    oauthAccessToken: connectorSchema.oauthAccessTokens,
+    oauthConsent: connectorSchema.oauthConsents,
+    jwks: connectorSchema.jwks,
   };
   const connectorEndpoints =
     options.paseoConnector === true ? connectorOAuthEndpoints(options.baseURL) : undefined;

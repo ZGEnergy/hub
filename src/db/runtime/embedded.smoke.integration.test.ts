@@ -26,6 +26,25 @@ it("joins runtime queries to the active embedded transaction", async () => {
   }
 });
 
+it("re-applies the fork journal over connector tables that already exist", async () => {
+  const root = await mkdtemp(join(tmpdir(), "hub-pglite-fork-journal-"));
+  const { runtime } = await embeddedDatabaseRuntime(join(root, "database"));
+  try {
+    await runtime.migrate();
+    await runtime.query("delete from drizzle.__fork_migrations");
+    await runtime.migrate();
+
+    const result = await runtime.query<{ fork: number; connections: string }>(
+      `select (select count(*)::integer from drizzle.__fork_migrations) as fork,
+              to_regclass('public.connector_connections')::text as connections`,
+    );
+    assert.deepEqual(result.rows, [{ fork: 1, connections: "connector_connections" }]);
+  } finally {
+    await runtime.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it("runs the bootstrap, credential lock, and lease claim flows on embedded storage", async () => {
   const root = await mkdtemp(join(tmpdir(), "hub-pglite-smoke-"));
   const { runtime, locks } = await embeddedDatabaseRuntime(join(root, "database"));

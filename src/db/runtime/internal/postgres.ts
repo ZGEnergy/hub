@@ -18,9 +18,8 @@ import type {
   TransactionHandle,
 } from "../index.js";
 import { postgresLocks } from "../locks/index.js";
-import { runtimeFile } from "../../../runtime-files.js";
+import { MIGRATION_JOURNALS } from "./migration-journals.js";
 
-const MIGRATIONS_FOLDER = runtimeFile("drizzle");
 const DEFAULT_POSTGRES_DATABASE = "postgres";
 
 export async function createPostgresRuntime(
@@ -74,7 +73,12 @@ class PostgresRuntime implements DatabaseRuntime {
   }
 
   async migrate(): Promise<void> {
-    await migrate(this.database, { migrationsFolder: MIGRATIONS_FOLDER });
+    for (const journal of MIGRATION_JOURNALS) {
+      await migrate(this.database, {
+        migrationsFolder: journal.folder,
+        migrationsTable: journal.table,
+      });
+    }
   }
 
   async close(): Promise<void> {

@@ -18,9 +18,7 @@ import { embeddedLocks } from "../locks/index.js";
 import type { EmbeddedLockLifecycle } from "../locks/index.js";
 import { acquireDataDirectoryLock, type DataDirectoryLock } from "./data-directory-lock.js";
 import { reportFailure } from "../../../failures/index.js";
-import { runtimeFile } from "../../../runtime-files.js";
-
-const MIGRATIONS_FOLDER = runtimeFile("drizzle");
+import { MIGRATION_JOURNALS } from "./migration-journals.js";
 
 export async function createEmbeddedRuntime(dataDirectory: string): Promise<DatabaseRuntimeBundle> {
   const resolvedDataDirectory = resolve(dataDirectory);
@@ -118,17 +116,22 @@ class EmbeddedRuntime implements DatabaseRuntime {
   }
 
   async migrate(): Promise<void> {
-    const migrations = readMigrationFiles({ migrationsFolder: MIGRATIONS_FOLDER });
+    for (const journal of MIGRATION_JOURNALS)
+      await this.migrateJournal(journal.folder, journal.table);
+  }
+
+  private async migrateJournal(folder: string, table: string): Promise<void> {
+    const migrations = readMigrationFiles({ migrationsFolder: folder });
     await this.client.exec(`
       create schema if not exists drizzle;
-      create table if not exists drizzle.__drizzle_migrations (
+      create table if not exists drizzle.${table} (
         id serial primary key,
         hash text not null,
         created_at bigint
       );
     `);
     const applied = await this.client.query<{ created_at: number | string | null }>(
-      `select created_at from drizzle.__drizzle_migrations order by created_at desc limit 1`,
+      `select created_at from drizzle.${table} order by created_at desc limit 1`,
     );
     const lastCreatedAt = Number(applied.rows[0]?.created_at ?? 0);
     await this.client.transaction(async (transaction) => {
@@ -137,10 +140,10 @@ class EmbeddedRuntime implements DatabaseRuntime {
         // PGlite's exec path accepts the intentional multi-command breakpoint chunks used by
         // historical migrations; its prepared-query path rejects those chunks.
         for (const statement of migration.sql) await transaction.exec(statement);
-        await transaction.query(
-          `insert into drizzle.__drizzle_migrations (hash, created_at) values ($1, $2)`,
-          [migration.hash, migration.folderMillis],
-        );
+        await transaction.query(`insert into drizzle.${table} (hash, created_at) values ($1, $2)`, [
+          migration.hash,
+          migration.folderMillis,
+        ]);
       }
     });
   }

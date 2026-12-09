@@ -315,7 +315,7 @@ describe("database migration application", () => {
     assert.deepEqual(after, before);
     assert.deepEqual(await historicalShape(fixture.url), {
       authTables: 7,
-      drizzleMigrations: 56,
+      drizzleMigrations: 55,
       legacyArtifacts: null,
       legacyOperatorPrincipals: null,
       bootstrapOrganizationId: fixture.organizationId,
@@ -543,6 +543,37 @@ describe("database migration application", () => {
     await rerun.close();
 
     assert.deepEqual(await historicalShape(url), before);
+  });
+
+  it("applies the fork's tables from their own migration journal", async () => {
+    const url = databaseUrl(postgres, "fork_journal");
+    const database = await createDatabase(url);
+    await database.close();
+
+    const { rows } = await poolQuery<{ fork: number; upstream: number; connections: string }>(
+      url,
+      `select (select count(*)::integer from drizzle.__fork_migrations) as fork,
+              (select count(*)::integer from drizzle.__drizzle_migrations) as upstream,
+              to_regclass('public.connector_connections')::text as connections`,
+    );
+    assert.deepEqual(rows[0], { fork: 1, upstream: 55, connections: "connector_connections" });
+  });
+
+  it("re-applies the fork journal over connector tables that already exist", async () => {
+    // A database from before the journal split holds these tables under upstream's journal only.
+    const url = databaseUrl(postgres, "fork_rerun");
+    const database = await createDatabase(url);
+    await database.close();
+    await poolQuery(url, "delete from drizzle.__fork_migrations");
+
+    const rerun = await createDatabase(url);
+    await rerun.close();
+
+    const { rows } = await poolQuery<{ fork: number }>(
+      url,
+      "select count(*)::integer as fork from drizzle.__fork_migrations",
+    );
+    assert.deepEqual(rows[0], { fork: 1 });
   });
 
   it("opens an existing database without requiring access to the maintenance database", async () => {

@@ -81,14 +81,17 @@ describe("database migrations", () => {
     assert.match(migration, /DELETE FROM "organization_connection_attempts"/u);
   });
 
-  it("orders journal timestamps so an upgraded database never skips a migration", () => {
-    // Both migrators skip any migration whose timestamp is not later than the newest one
-    // already applied, so a later journal entry with an earlier timestamp is silently lost.
-    const migrations = readMigrationFiles({ migrationsFolder: join(here, "../../drizzle") });
-    const outOfOrder = migrations.flatMap((migration, index) =>
-      index > 0 && migration.folderMillis <= migrations[index - 1]!.folderMillis ? [index] : [],
-    );
+  it.each(["drizzle", "drizzle-fork"])(
+    "orders %s journal timestamps so an upgraded database never skips a migration",
+    (folder) => {
+      // Both migrators skip any migration whose timestamp is not later than the newest one
+      // already applied, so a later journal entry with an earlier timestamp is silently lost.
+      const migrations = readMigrationFiles({ migrationsFolder: join(here, "../..", folder) });
+      const outOfOrder = migrations.flatMap((migration, index) =>
+        index > 0 && migration.folderMillis <= migrations[index - 1]!.folderMillis ? [index] : [],
+      );
 
-    assert.deepEqual(outOfOrder, []);
-  });
+      assert.deepEqual(outOfOrder, []);
+    },
+  );
 });
