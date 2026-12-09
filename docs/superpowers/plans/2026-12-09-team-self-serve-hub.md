@@ -61,9 +61,12 @@ says otherwise; the blockers come first, then this plan.
 
 Done locally in the 2026-12-09 session.
 
-- [ ] **Step 1:** Confirm the session's recorded results: `typecheck`, `lint`, `format:check`,
-      `db:check`, `npm test`, and the source and connector E2E suites against Paseo v0.20.3. Rerun any
-      suite whose result is missing or failed.
+- [x] **Step 1:** Recorded on 2026-12-09 at `ec2f993`: `typecheck`, `lint`, `format:check`,
+      `db:check` and `build` clean; `npm test` 206 files and 2,009 tests passed (34 skipped);
+      `test:e2e:hub:connector` 9/9 and `test:e2e:hub:source` 10/10 against source-built Paseo v0.20.3
+      with a real Claude Code agent. The source suite needs CI's environment: `@openai/codex@0.144.0`
+      on `PATH` and an empty `CODEX_HOME`. With a personal codex login, codex lists that account's
+      models, which omit `gpt-5.5`, and the bundle-install test fails. `docker:smoke` passed and `test:e2e:browser` passed 114/114.
 - [ ] **Step 2:** Do not push or deploy yet. Task 1 lands on this same branch first.
 
 ### Task 1: Give fork-only tables their own migration journal
@@ -204,6 +207,9 @@ The guide has four sections:
 - **Offboarding and known gaps:** removing a member leaves their personal organization, account and
   machines untouched, and the operator console can't revoke them. Integrations connect to one
   organization each, so team GitHub, Slack, Linear and Discord events can't run on personal machines.
+  A trigger's model must be in the target machine's own provider catalog, which depends on that
+  machine's CLI version and login. On 2026-12-09, codex 0.174 with a personal login listed `gpt-6.x`
+  models but not `gpt-5.5`.
 
 - [ ] **Step 1:** Write the guide.
 - [ ] **Step 2:** Walk through it on a local Hub (`npm run dev` with a throwaway
@@ -220,7 +226,9 @@ Needs a public HTTPS origin running the Task 2 image.
 
 - [ ] **Step 1:** Link claude.ai (web) and Claude Code. Record whether each one links, lists the tools,
       runs `start_agent` and `get_agent`, survives an access-token expiry (more than one hour) through
-      refresh, and gets `invalid_token` after revocation at `/oauth/connections`.
+      refresh, and gets `invalid_token` after revocation at `/oauth/connections`. Link one of them while
+      signed out, using Continue with Google (or GitHub). Expected: the provider returns the browser to
+      `/oauth/connect` with its signed query, and machine selection follows.
 - [ ] **Step 2:** Repeat the refresh and revocation checks for ChatGPT; its earlier report covered
       neither.
 - [ ] **Step 3:** Record the results under Evidence in `docs/paseo-connector.md`, replacing "not
