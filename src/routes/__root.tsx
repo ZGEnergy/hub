@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Link, createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
 import { Button } from "../components/ui/button.js";
+import { ReloadBanner } from "../stale-deploy/reload-banner.js";
 import "../styles.entry.js";
 
 export const Route = createRootRoute({
@@ -39,7 +40,7 @@ function NotFound() {
           <p className="text-sm text-muted-foreground">404</p>
           <h1 className="text-xl font-title">Page not found</h1>
           <p className="text-sm text-muted-foreground">
-            This address does not match a page in Paseo Hub. Check the address or return home.
+            This address does not match a page in Paseo Hub. Check the address or return home
           </p>
           <div>
             <Button asChild>
@@ -60,6 +61,7 @@ function Document({ children }: { children: ReactNode }) {
       </head>
       <body>
         {children}
+        <ReloadBanner />
         <Scripts />
       </body>
     </html>

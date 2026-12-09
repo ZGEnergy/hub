@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chromium, type Browser, type Page } from "@playwright/test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { afterAll, beforeAll, describe, it } from "vitest";
 import { z } from "zod";
 import { HubE2E } from "./harness/index.js";
@@ -246,9 +245,6 @@ describeConnector("Paseo Agent Connector against a real daemon and real agents",
     const transport = new StreamableHTTPClientTransport(new URL(`${origin}/mcp/paseo`), {
       requestInit: { headers: { authorization: `Bearer ${token}` } },
     });
-    // The SDK's getter is typed `string | undefined` while its Transport interface uses an
-    // exact-optional `sessionId?: string`; the runtime class is the SDK's official transport.
-    // @ts-expect-error upstream SDK exactOptionalPropertyTypes mismatch
     await client.connect(transport);
     return client;
   }

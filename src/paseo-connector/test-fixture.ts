@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { expect } from "vitest";
 import { z } from "zod";
 import type { AuthServer } from "../auth/server.js";
@@ -163,6 +162,7 @@ export class FakeDaemon implements AgentConnection {
 export function daemonConnection(daemon: FakeDaemon): DaemonConnection {
   return {
     agents: daemon,
+    listProjects: async () => [],
     async getProviderSnapshot({ cwd }) {
       return {
         requestId: randomUUID(),
@@ -236,9 +236,6 @@ export async function connectMcp(
   const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
     requestInit: { headers: { authorization: `Bearer ${token}` } },
   });
-  // The SDK's getter is typed `string | undefined` while its Transport interface uses an
-  // exact-optional `sessionId?: string`; the runtime class is the SDK's official transport.
-  // @ts-expect-error upstream SDK exactOptionalPropertyTypes mismatch
   await client.connect(transport);
   return client;
 }

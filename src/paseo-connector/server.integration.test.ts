@@ -93,7 +93,10 @@ describe("Paseo Agent Connector MCP endpoint", () => {
         auth,
         entitlements: composeEntitlements(database, bundle.runtime).service,
         billing: null,
-        daemonConnectionForId: (daemonId) => online.get(daemonId),
+        daemonConnections: {
+          connection: (daemonId) => online.get(daemonId),
+          dispatchableDaemonIds: () => [...online.keys()],
+        },
         close: () => Promise.resolve(),
       }),
     );
@@ -496,9 +499,12 @@ describe("Paseo Agent Connector MCP endpoint", () => {
     const client = await mcp(token);
     try {
       const abort = new AbortController();
-      const pending = client.callTool({ name: "start_agent", arguments: launch() }, undefined, {
-        signal: abort.signal,
-      });
+      const pending = client.callTool(
+        { name: "start_agent", arguments: launch() },
+        {
+          signal: abort.signal,
+        },
+      );
       await sending;
       abort.abort();
       await expect(pending).rejects.toThrow();
