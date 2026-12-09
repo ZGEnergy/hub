@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Teammates sign themselves up on one shared fork Hub, create a personal organization, enroll
+**Goal:** Invited teammates sign in to one shared fork Hub, create a personal organization, enroll
 their own desktop and always-on Paseo daemons, and link MCP clients through the Paseo Agent Connector,
 isolated from each other, from a published fork image.
 
@@ -16,19 +16,16 @@ as `ghcr.io/zgenergy/hub:<version>` prerelease images.
 `@modelcontextprotocol/server` 2.4, Vitest, Docker, GitHub Actions.
 
 **Spec:** No separate spec. The requirements are the 2026-12-09 shipping assessment (blockers 1–5)
-and Joe's answers: teammates self-serve; the connector stays fork-only until an upstream-fit review
+and Joe's answers: teammates self-serve after a one-time invitation (no email-domain sign-up); the
+connector stays because hosted chat apps (ChatGPT, Dotty, claude.ai) must drive agents; the connector stays fork-only until an upstream-fit review
 says otherwise; the blockers come first, then this plan.
 
 ## Global Constraints
 
 - Starts from branch `ship-readiness`: fork main merged with upstream `getpaseo/hub` main (0.12.0+),
-  connector moved to MCP SDK v2, connector tables recreated as re-runnable migration
-  `drizzle/0055_paseo_agent_connector.sql`, and the test
-  `orders journal timestamps so an upgraded database never skips a migration`.
-- Never deploy a build whose `drizzle/` journal contains `0055_paseo_agent_connector`. Applying it
-  raises the database's newest-applied timestamp to 2026-12-09, after which upstream migrations
-  generated earlier but merged later are skipped there for good. Task 1 removes it before anything
-  merges.
+  connector moved to MCP SDK v2, and Task 1's split journal.
+- Fork-only tables live in `src/paseo-connector/schema.ts` and migrate from `drizzle-fork/` under
+  `drizzle.__fork_migrations`. `drizzle/` and `src/db/schema.ts` stay byte-identical to upstream.
 - Migration journals: `when` strictly increases within each journal. Every fork migration is
   re-runnable (`IF NOT EXISTS`, or a `DO $$ ... EXCEPTION WHEN duplicate_object` guard).
 - New behavior is off unless configured, and every consequential behavior is explicit
@@ -43,17 +40,16 @@ says otherwise; the blockers come first, then this plan.
 
 ## Review Focus
 
-1. Email-domain allowlist inputs `Joe@ZGEnergy.COM`, `joe@zgenergy.com`, `x@sub.zgenergy.com` and
-   `x@evil-zgenergy.com`: matching is case-insensitive and exact on the domain, and subdomains are
-   refused unless listed. Covered in Task 3.
-2. A Google or GitHub sign-in that creates a new account obeys the allowlist exactly like a password
-   sign-up. Covered in Task 3.
-3. An allowlist set without email verification (no `RESEND_API_KEY`) would admit anyone who types a
-   listed domain, so Hub refuses to start. Covered in Task 3.
-4. A database that already applied `0055_paseo_agent_connector` upgrades to the split-journal layout
-   with no error and no duplicate tables. Covered in Task 1.
-5. The image runs with `NODE_ENV=production` and sign-in still works over plain `http://127.0.0.1`
+1. A database whose connector tables came from earlier upstream-journal migrations upgrades with no
+   error and no duplicate tables. Covered in Task 1 by
+   `re-applies the fork journal over connector tables that already exist` (PostgreSQL and PGlite).
+2. The image runs with `NODE_ENV=production` and sign-in still works over plain `http://127.0.0.1`
    (cookie `secure` flags must not lock out the smoke test). Covered in Task 2.
+3. A teammate invited as `admin` instead of `member` can approve a CLI login for the team
+   organization and drive every machine in it through the connector. Task 4's walk-through checks
+   that a `member` is refused at `/cli-login` and sees no team machines in the connector picker.
+4. A hosted client that loses its refresh token or caches an old registration must re-link, not
+   fail silently. Covered in Task 5.
 
 ---
 
@@ -67,7 +63,7 @@ Done locally in the 2026-12-09 session.
       with a real Claude Code agent. The source suite needs CI's environment: `@openai/codex@0.144.0`
       on `PATH` and an empty `CODEX_HOME`. With a personal codex login, codex lists that account's
       models, which omit `gpt-5.5`, and the bundle-install test fails. `docker:smoke` passed and `test:e2e:browser` passed 114/114.
-- [ ] **Step 2:** Do not push or deploy yet. Task 1 lands on this same branch first.
+- [x] **Step 2:** Task 1 landed on this branch before any push.
 
 ### Task 1: Give fork-only tables their own migration journal
 
@@ -94,28 +90,19 @@ database. A separate journal and tracking table remove that ordering problem.
 
 **Interfaces:**
 
-- Produces: `FORK_MIGRATIONS_FOLDER` and `FORK_MIGRATIONS_TABLE = "__fork_migrations"`, exported
-  beside the existing `MIGRATIONS_FOLDER`.
+- Produces: `MIGRATION_JOURNALS` in `src/db/runtime/internal/migration-journals.ts`: upstream's
+  `drizzle/` with table `__drizzle_migrations`, then `drizzle-fork/` with table `__fork_migrations`.
 
-- [ ] **Step 1:** Extend the ordering test to check both journals, named
-      `orders each journal's timestamps so an upgraded database never skips a migration`.
-- [ ] **Step 2:** In `migrations.integration.test.ts`, add
-      `upgrades a database that already applied 0055_paseo_agent_connector`: apply the current journal
-      (through `0055`), then migrate with the split layout. Assert that migration succeeds, that each
-      connector and OAuth table exists once, and that `drizzle.__fork_migrations` holds one row.
-      Run it with `npx vitest run src/db/migrations.integration.test.ts`. Expected: FAIL, because
-      `__fork_migrations` doesn't exist yet.
-- [ ] **Step 3:** Move the tables and add the second config. Generate with
-      `npx drizzle-kit generate --config drizzle.fork.config.ts --name paseo_agent_connector`. Make
-      the SQL re-runnable using the same guards as today's `0055`. Remove `0055` from `drizzle/`.
-- [ ] **Step 4:** Wire both runners to apply the two folders in order, and update `drizzleMigrations`
-      in the historical-shape assertion to 55.
-- [ ] **Step 5:** Run `npm run db:check`, `npm test`, and
-      `npx vitest run src/db/migrations.integration.test.ts`. Expected: PASS.
-- [ ] **Step 6:** Commit:
-      `refactor(db): apply fork-only tables from their own migration journal`.
-- [ ] **Step 7 (Joe's go-ahead):** Push `ship-readiness` and open a PR against `ZGEnergy/hub` main.
-      CI must pass, including the E2E jobs pinned to `PASEO_E2E_COMMIT`. Then merge.
+- [x] **Steps 1–6 (2026-12-09, commit `f17ea3f`):** The ordering test runs for both journals. New
+      tests: `applies the fork's tables from their own migration journal` and
+      `re-applies the fork journal over connector tables that already exist` (PostgreSQL), plus the
+      same re-apply test on embedded storage. All failed first because `__fork_migrations` didn't
+      exist. The generated fork migration matches the removed `0055` statement for statement and
+      is re-runnable. `db:check` covers both configs. The Dockerfile and the npm `files` list ship
+      `drizzle-fork/`.
+- [ ] **Step 7 (approved by Joe on 2026-12-09):** Rerun the full verification list, push
+      `ship-readiness`, and open a PR against `ZGEnergy/hub` main. CI must pass, including the E2E jobs
+      pinned to `PASEO_E2E_COMMIT`. Then merge.
 
 ### Task 2: Publish a production fork image
 
@@ -145,44 +132,10 @@ database. A separate journal and tracking table remove that ordering problem.
       `ghcr.io/zgenergy/hub:0.12.0-zge.1`; a prerelease doesn't move `latest`. Then choose:
       make the GHCR package public, or document `docker login ghcr.io` for teammates.
 
-### Task 3: Restrict open self-registration to company email domains
+### Task 3: Email-domain sign-up (dropped)
 
-Under `invite_only`, every teammate needs an invitation. This lets `open` registration admit only
-listed domains, so teammates can sign up without one.
-
-**Files:**
-
-- Modify: `src/auth/instance-policy.ts` (`InstanceAuthPolicy.registrationEmailDomains: readonly string[]`;
-  `readInstanceAuthPolicy` parses `PASEO_REGISTRATION_EMAIL_DOMAINS` as comma-separated, trimmed,
-  lowercased bare domains, and throws `PASEO_REGISTRATION_EMAIL_DOMAINS must list bare domains such as example.com`
-  for anything containing `@`, `/` or whitespace; the default is `[]`)
-- Modify: `src/auth/registration-admission.ts` (in `open` mode, admit only when the list is empty
-  or `emailDomain(email)` is in it; invitations keep admitting under `invite_only` unchanged)
-- Modify: `src/index.ts` (refuse to start with
-  `PASEO_REGISTRATION_EMAIL_DOMAINS needs RESEND_API_KEY so new accounts verify their address` when the
-  list is non-empty and no account mailer is configured)
-- Create: `src/auth/instance-policy.test.ts`
-- Test: `src/auth/registration-admission.integration.test.ts`
-- Modify: `.env.example`, `README.md` (one paragraph each)
-
-**Interfaces:**
-
-- Produces: `emailDomain(email: string): string` (lowercased part after the last `@`), exported
-  from `src/auth/registration-admission.ts`.
-
-- [ ] **Step 1:** Write `instance-policy.test.ts`:
-      `parses PASEO_REGISTRATION_EMAIL_DOMAINS into lowercased domains` (`" ZGEnergy.com, example.org "`
-      → `["zgenergy.com", "example.org"]`); `rejects an address in PASEO_REGISTRATION_EMAIL_DOMAINS`
-      (`"joe@zgenergy.com"` throws the message above); and `defaults to no domain restriction` (`[]`).
-- [ ] **Step 2:** Extend `registration-admission.integration.test.ts`:
-      `admits only listed domains in open mode` (`Joe@ZGEnergy.COM` admitted; `x@sub.zgenergy.com` and
-      `x@evil-zgenergy.com` refused); `still admits an invited address outside the list under invite_only`;
-      and `refuses an unlisted domain arriving through social sign-in`, which drives the same admission
-      path that `server.ts` uses for provider sign-ups.
-- [ ] **Step 3:** Run both files. Expected: FAIL (the property doesn't exist yet).
-- [ ] **Step 4:** Implement the parsing, the admission check, and the startup refusal.
-- [ ] **Step 5:** Run both files plus `npm run typecheck`. Expected: PASS.
-- [ ] **Step 6:** Commit: `feat(auth): limit open registration to listed email domains`.
+Dropped on 2026-12-09: Joe chose invitation-only accounts. The operator invites each teammate once,
+as `member`; everything after that is self-serve.
 
 ### Task 4: Team setup guide, checked on a real Hub
 
@@ -193,8 +146,8 @@ listed domains, so teammates can sign up without one.
 
 The guide has four sections:
 
-- **Operator:** env values `PASEO_REGISTRATION_MODE=open` with `PASEO_REGISTRATION_EMAIL_DOMAINS`
-  and `RESEND_*`, or `invite_only`; plus `PASEO_ORGANIZATION_CREATION=open`,
+- **Operator:** env values `PASEO_REGISTRATION_MODE=invite_only` (the default),
+  `PASEO_ORGANIZATION_CREATION=open`,
   `PASEO_HUB_PASEO_CONNECTOR=enabled`, and `PASEO_HUB_TRUSTED_CLIENT_IP_HEADER`. Invite teammates to
   the team organization as `member`, never `admin`: an admin can approve a CLI login for the team
   organization and can drive every machine in it through the connector.
