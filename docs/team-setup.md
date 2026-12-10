@@ -100,3 +100,8 @@ owners and admins can link a connector to it.
   organization. Team integrations therefore can't dispatch to personal machines.
 - A trigger's model has to be in the target machine's own provider catalog, which depends on that
   machine's provider CLI version and login.
+- The connector's tools only reach agents started through the link, but the agents it starts can do
+  whatever agents on that machine can. On a machine you also use yourself, they can see and steer your
+  other agents once the daemon injects Paseo's agent tools, as Paseo 0.20.3 does by default.
+  Connect chat apps through a separate daemon home with those tools off. See
+  [What started agents can reach](paseo-connector.md#what-started-agents-can-reach).
