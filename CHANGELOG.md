@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.12.0-zge.1 - 2026-12-09
+
+ZGEnergy fork of Hub 0.12.0, published as `ghcr.io/zgenergy/hub:0.12.0-zge.1`. There is no npm package. It includes everything in 0.12.0 plus upstream main through `2b7f809`, and is tested against Paseo v0.20.3. Set `PASEO_HUB_VERSION` in `.env`; `compose.yml` now pulls the fork image.
+
+### Highlights
+
+- **Paseo Agent Connector.** An OAuth-protected remote MCP server at `/mcp/paseo`. MCP clients such as ChatGPT and claude.ai can start, follow, message and cancel coding agents on one enrolled machine and directory per link. It's off unless `PASEO_HUB_PASEO_CONNECTOR=enabled` and `PASEO_HUB_APP_URL` is HTTPS. See [docs/paseo-connector.md](docs/paseo-connector.md).
+
+### Improved
+
+- The image runs with `NODE_ENV=production`, which turns on Better Auth's rate limits.
+- The connector's tables migrate from `drizzle-fork/` under their own tracking table, after upstream's migrations. The migration is re-runnable, so a database that already has connector tables keeps them.
+
 ## 0.12.0 - 2026-11-26
 
 Upgrade your Paseo daemons to v0.17.5 before you upgrade Hub. Hub 0.12.0 applies five additive database migrations (0050 to 0054) on start. No environment variable is required.

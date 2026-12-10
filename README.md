@@ -29,6 +29,14 @@ Paseo Hub is the self-hosted automation layer for [Paseo](https://paseo.sh). Con
  Discord ┘
 ```
 
+## This fork
+
+This is ZGEnergy's fork of [getpaseo/hub](https://github.com/getpaseo/hub). It adds the
+[Paseo Agent Connector](docs/paseo-connector.md), an OAuth-protected remote MCP server that lets
+hosted clients such as ChatGPT and claude.ai start and follow coding agents on your daemons. Run it
+from the `ghcr.io/zgenergy/hub` image with [Docker Compose](#run-with-docker-compose).
+`npx @getpaseo/hub` and `ghcr.io/getpaseo/hub` install upstream Hub, which has no connector.
+
 ## Quick start
 
 You need Node.js and [Paseo installed and running](https://paseo.sh/docs).
@@ -71,7 +79,7 @@ Embedded mode supports one Hub process per data directory. Docker Compose contin
 You need Docker, Docker Compose, and a public HTTPS URL when connecting external providers.
 
 ```sh
-git clone https://github.com/getpaseo/hub.git
+git clone https://github.com/ZGEnergy/hub.git
 cd hub
 cp .env.example .env
 ```
@@ -120,7 +128,8 @@ Open `PASEO_HUB_APP_URL`, sign in with the bootstrap account, and replace its te
 paseo hub connect https://hub.example.com
 ```
 
-The image is published as `ghcr.io/getpaseo/hub:latest`.
+The image is published as `ghcr.io/zgenergy/hub:<version>`. Set `PASEO_HUB_VERSION` in `.env` to the
+release to run; fork releases are prereleases and have no `latest` tag.
 
 Before your first Fly deploy, copy `fly.example.toml` to `fly.toml` in your Hub checkout.
 Set `app`, `primary_region`, and `PASEO_HUB_APP_URL` to match your Fly app.

@@ -19,5 +19,6 @@ COPY --from=build /app/.output/ .output/
 COPY --from=build /app/drizzle/ drizzle/
 COPY --from=build /app/drizzle-fork/ drizzle-fork/
 
+ENV NODE_ENV=production
 EXPOSE 3000
 CMD ["npm", "start"]

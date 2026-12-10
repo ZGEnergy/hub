@@ -55,6 +55,12 @@ docker run --detach --rm --name "$container" --network "$network" \
 
 wait_healthy "$container"
 
+# Better Auth enables its rate limits only in production mode, so the image must set it.
+if [ "$(docker exec "$container" node -p process.env.NODE_ENV)" != production ]; then
+  echo "the image does not run with NODE_ENV=production" >&2
+  exit 1
+fi
+
 # Embedded mode runs Hub as PID 1 on a data volume. A SIGKILL must not leave a lock that blocks
 # the restart, and a second container on the same volume must be refused.
 docker run --detach --name "$embedded" --hostname hub \
