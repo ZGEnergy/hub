@@ -43,8 +43,11 @@ says otherwise; the blockers come first, then this plan.
 1. A database whose connector tables came from earlier upstream-journal migrations upgrades with no
    error and no duplicate tables. Covered in Task 1 by
    `re-applies the fork journal over connector tables that already exist` (PostgreSQL and PGlite).
-2. The image runs with `NODE_ENV=production` and sign-in still works over plain `http://127.0.0.1`
-   (cookie `secure` flags must not lock out the smoke test). Covered in Task 2.
+2. The image runs with `NODE_ENV=production` and sign-in still works over plain `http://127.0.0.1`.
+   Settled by code reading in Task 2: Better Auth sets the cookie `secure` flag from the
+   `PASEO_HUB_APP_URL` protocol, not from `NODE_ENV`
+   (`node_modules/better-auth/dist/cookies/index.mjs:21`). The browser E2E harness already runs Hub
+   with `NODE_ENV=production` (`src/e2e/harness/index.ts:1735`).
 3. A teammate invited as `admin` instead of `member` can approve a CLI login for the team
    organization and drive every machine in it through the connector. Task 4's walk-through checks
    that a `member` is refused at `/cli-login` and sees no team machines in the connector picker.
@@ -100,9 +103,9 @@ database. A separate journal and tracking table remove that ordering problem.
       exist. The generated fork migration matches the removed `0055` statement for statement and
       is re-runnable. `db:check` covers both configs. The Dockerfile and the npm `files` list ship
       `drizzle-fork/`.
-- [ ] **Step 7 (approved by Joe on 2026-12-09):** Rerun the full verification list, push
-      `ship-readiness`, and open a PR against `ZGEnergy/hub` main. CI must pass, including the E2E jobs
-      pinned to `PASEO_E2E_COMMIT`. Then merge.
+- [x] **Step 7 (2026-12-09):** Full verification list green locally, then
+      [PR #3](https://github.com/ZGEnergy/hub/pull/3) passed all 9 CI checks and was merged as
+      `ea6116e`.
 
 ### Task 2: Publish a production fork image
 
@@ -110,8 +113,7 @@ database. A separate journal and tracking table remove that ordering problem.
 
 - Modify: `Dockerfile` (runtime stage `ENV NODE_ENV=production`)
 - Modify: `scripts/docker-smoke.sh` (after `wait_healthy "$container"`, assert
-  `docker exec "$container" node -p process.env.NODE_ENV` prints `production`, and that a password
-  sign-in to the bootstrap account over `http://127.0.0.1:$port` returns a session cookie)
+  `docker exec "$container" node -p process.env.NODE_ENV` prints `production`)
 - Modify: `compose.yml` (`image: ghcr.io/zgenergy/hub:${PASEO_HUB_VERSION:?set PASEO_HUB_VERSION}`)
 - Modify: `.env.example` (add `PASEO_HUB_VERSION=0.12.0-zge.1`,
   `PASEO_HUB_PASEO_CONNECTOR=enabled`, `PASEO_ORGANIZATION_CREATION=open`, and
@@ -121,13 +123,15 @@ database. A separate journal and tracking table remove that ordering problem.
 - Modify: `package.json` and `package-lock.json` version `0.12.0-zge.1`; `CHANGELOG.md` section
   `## 0.12.0-zge.1 - <date>`
 
-- [ ] **Step 1:** Add the smoke assertions and run `npm run docker:smoke`. Expected: FAIL on
-      `NODE_ENV`.
-- [ ] **Step 2:** Set `ENV NODE_ENV=production` and rerun. Expected: PASS, sign-in assertion
-      included. If sign-in fails over plain HTTP, stop and report; do not loosen the cookie settings.
-- [ ] **Step 3:** Update compose, `.env.example`, README, version and changelog. Run
-      `npm run release:check`. Expected: PASS.
-- [ ] **Step 4:** Commit: `chore(release): ship fork image 0.12.0-zge.1`.
+- [x] **Steps 1–4 (2026-12-09, commit `5623acb` on branch `fork-image`):** The smoke assertion failed
+      first with "the image does not run with NODE_ENV=production", then passed once the runtime
+      stage set it. The sign-in assertion was dropped (see Review Focus 2).
+      `docker compose config` with `.env` copied from `.env.example` resolves
+      `ghcr.io/zgenergy/hub:0.12.0-zge.1`, and without `PASEO_HUB_VERSION` it refuses with "set
+      PASEO_HUB_VERSION in .env". `scripts/release-metadata.mjs v0.12.0-zge.1` yields `prerelease=true`
+      and the single tag `ghcr.io/zgenergy/hub:0.12.0-zge.1`. `release:check` passed. The README
+      link to `docs/team-setup.md` waits for Task 4.
+- [ ] **Step 4b (Joe's go-ahead):** Push `fork-image`, open a PR, and merge it once CI passes.
 - [ ] **Step 5 (Joe's go-ahead):** Push tag `v0.12.0-zge.1`. The Release workflow publishes
       `ghcr.io/zgenergy/hub:0.12.0-zge.1`; a prerelease doesn't move `latest`. Then choose:
       make the GHCR package public, or document `docker login ghcr.io` for teammates.
@@ -176,6 +180,12 @@ The guide has four sections:
 ### Task 5: Verify hosted MCP clients against the connector
 
 Needs a public HTTPS origin running the Task 2 image.
+
+Already observed on 2026-12-09, against the deployed pre-merge build: claude.ai is linked through the
+connector. `get_connection` returned machine `lightning-7f51dedf` (online), directory
+`/home/joe/code/zge-workspace`, all three scopes, and a link created on 2026-11-10. So claude.ai
+links, and its access has renewed through refresh for a month past the one-hour token lifetime.
+After deploying the Task 2 image (MCP SDK v2), check first that this existing link still answers.
 
 - [ ] **Step 1:** Link claude.ai (web) and Claude Code. Record whether each one links, lists the tools,
       runs `start_agent` and `get_agent`, survives an access-token expiry (more than one hour) through
