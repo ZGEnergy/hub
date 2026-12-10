@@ -36,6 +36,7 @@ This is ZGEnergy's fork of [getpaseo/hub](https://github.com/getpaseo/hub). It a
 hosted clients such as ChatGPT and claude.ai start and follow coding agents on your daemons. Run it
 from the `ghcr.io/zgenergy/hub` image with [Docker Compose](#run-with-docker-compose).
 `npx @getpaseo/hub` and `ghcr.io/getpaseo/hub` install upstream Hub, which has no connector.
+[Team setup](docs/team-setup.md) covers inviting teammates and connecting each person's own machines.
 
 ## Quick start
 

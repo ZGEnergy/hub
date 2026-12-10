@@ -174,14 +174,13 @@ The guide has four sections:
   machine's CLI version and login. On 2026-12-09, codex 0.174 with a personal login listed `gpt-6.x`
   models but not `gpt-5.5`.
 
-- [ ] **Step 1:** Write the guide.
-- [ ] **Step 2:** Walk through it on a local Hub (`npm run dev` with a throwaway
-      `PASEO_HUB_DATA_DIR`) with two accounts and two daemons (`--home` per daemon). Record each step
-      as pass or fail in the checklist, including: account B's connector machine picker doesn't show
-      account A's machine; a `member` of the team organization sees the switch-organization message on
-      `/cli-login`.
-- [ ] **Step 3:** Fix the guide wherever the walk-through disagreed. Commit:
-      `docs: add team self-serve setup guide`.
+- [x] **Steps 1–3 (2026-12-09):** `docs/team-setup.md` written and walked through on a local
+      production build with an admin, two invited members and three daemons. Results are in
+      `docs/qa/team-setup/2026-12-checklist.md`. Members were refused at `/cli-login` from the team
+      organization, and each connector picker listed only that person's machines. One correction
+      came from the walk: `paseo hub connect` grants no permission by default. The guide now uses
+      `paseo hub connect <origin> --permission hub.execute` and documents
+      `paseo hub permissions grant hub.execute`. The README links the guide.
 
 ### Task 5: Verify hosted MCP clients against the connector
 
