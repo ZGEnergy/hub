@@ -15,8 +15,10 @@ POST only, stateless. Each request is answered in its own response: 2026-07-28 c
 fallback. GET and DELETE answer `405`; there is no long-lived event stream.
 
 Each OAuth connection is bound to one enrolled daemon and one working directory, both chosen by the user
-during linking. The connector only sees agents it started itself through that connection. Other Paseo
-sessions on the machine never appear in it and cannot be addressed.
+during linking. The connector's tools only see agents started through that connection. Other Paseo
+sessions on the machine never appear in them and can't be addressed through them. That boundary
+covers the connector's tools, not the agents they start. A started agent is an ordinary agent on that
+daemon and can do whatever agents there can; see [What started agents can reach](#what-started-agents-can-reach).
 
 Nothing in the connector depends on which vendor's client is calling. Any client that implements the
 capabilities in [Client requirements](#client-requirements) takes the same path. The calling client and the
@@ -309,6 +311,47 @@ appear in it.
 | `connection_revoked`                 | The connection was revoked, or the account lost organization membership or was demoted below owner or admin. |
 | `invalid_input`                      | The arguments are invalid. The message lists the fields.                                                     |
 | `internal_error`                     | An unexpected Hub failure. Hub logs it.                                                                      |
+
+## What started agents can reach
+
+The working directory and the connection's ownership limit what the connector's tools do. They don't
+limit the agent that `start_agent` launches. That agent runs on the daemon like any other, in the mode
+the client chose. It gets three things the connector doesn't control:
+
+- **Paseo's own agent tools, when the daemon injects them.** These include `list_agents` (every
+  agent on the host), `send_agent_prompt`, `get_agent_activity`, `kill_agent`, `archive_agent`,
+  `respond_to_permission`, and terminal and schedule tools. Whether an agent gets them depends only on
+  the daemon's `daemon.tools` settings and the provider's `paseoTools` policy, not on who created the
+  agent. Paseo 0.20.3 injects them by default. Paseo 0.16.2 didn't when `daemon.mcp.injectIntoAgents`
+  was unset (`packages/server/src/server/config.ts`).
+- **The provider's own user configuration.** A Claude agent also loads that OS user's Claude Code MCP
+  servers and claude.ai connectors.
+- **Whatever its mode allows.** In a mode that runs commands without asking, the agent acts as the
+  daemon's operating-system user. It can then reach anything that user can, including another daemon
+  on the same host that listens on loopback without a password.
+
+Observed on 2026-12-10, on a connector daemon running Paseo 0.16.2 with no tool settings: a Claude
+agent started through the connector, asked to name its tools without calling any, reported none of
+Paseo's agent tools. It did report the user's context-mode MCP server and the seven claude.ai Paseo
+connector tools.
+
+To keep connector agents away from your other agents:
+
+1. Enroll a daemon with its own `PASEO_HOME` for connector use, not the daemon you run your own
+   agents on.
+2. In that daemon's `config.json`, turn Paseo's agent tools off explicitly, so a Paseo upgrade
+   doesn't turn them on:
+
+   ```json
+   { "daemon": { "tools": { "enabled": false } } }
+   ```
+
+   Or restrict particular providers with `agents.providers.<id>.paseoTools`
+   (`enabled: false` or `disabledTools`).
+
+3. For a hard boundary from your own agents and files, run that daemon as a separate
+   operating-system user, or in a container or VM, and set a password on daemons that listen beyond
+   what that user should reach.
 
 ## Known limitations
 
