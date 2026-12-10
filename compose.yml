@@ -15,7 +15,7 @@ services:
       - postgres-data:/var/lib/postgresql/data
 
   hub:
-    image: ghcr.io/getpaseo/hub:latest
+    image: ghcr.io/zgenergy/hub:${PASEO_HUB_VERSION:?set PASEO_HUB_VERSION in .env}
     pull_policy: always
     restart: unless-stopped
     depends_on:
