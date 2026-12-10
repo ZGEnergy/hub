@@ -131,10 +131,16 @@ database. A separate journal and tracking table remove that ordering problem.
       PASEO_HUB_VERSION in .env". `scripts/release-metadata.mjs v0.12.0-zge.1` yields `prerelease=true`
       and the single tag `ghcr.io/zgenergy/hub:0.12.0-zge.1`. `release:check` passed. The README
       link to `docs/team-setup.md` waits for Task 4.
-- [ ] **Step 4b (Joe's go-ahead):** Push `fork-image`, open a PR, and merge it once CI passes.
-- [ ] **Step 5 (Joe's go-ahead):** Push tag `v0.12.0-zge.1`. The Release workflow publishes
-      `ghcr.io/zgenergy/hub:0.12.0-zge.1`; a prerelease doesn't move `latest`. Then choose:
-      make the GHCR package public, or document `docker login ghcr.io` for teammates.
+- [x] **Step 4b (2026-12-09):** [PR #4](https://github.com/ZGEnergy/hub/pull/4) passed all 9 CI
+      checks and was merged as `d62b7dc`.
+- [x] **Step 5 (2026-12-09):** Tag `v0.12.0-zge.1` was pushed on `d62b7dc`. The Release workflow
+      (run `48447697808`) succeeded and created the
+      [GitHub prerelease](https://github.com/ZGEnergy/hub/releases/tag/v0.12.0-zge.1). Joe chose a
+      public image.
+- [ ] **Step 6 (Joe, in GitHub):** Make the `hub` container package public: ZGEnergy packages →
+      `hub` → Package settings → Change visibility. Then confirm an anonymous pull works:
+      `docker logout ghcr.io; docker pull ghcr.io/zgenergy/hub:0.12.0-zge.1`. On 2026-12-09 an
+      anonymous manifest request returned HTTP 403, meaning the package is still private.
 
 ### Task 3: Email-domain sign-up (dropped)
 
@@ -168,14 +174,13 @@ The guide has four sections:
   machine's CLI version and login. On 2026-12-09, codex 0.174 with a personal login listed `gpt-6.x`
   models but not `gpt-5.5`.
 
-- [ ] **Step 1:** Write the guide.
-- [ ] **Step 2:** Walk through it on a local Hub (`npm run dev` with a throwaway
-      `PASEO_HUB_DATA_DIR`) with two accounts and two daemons (`--home` per daemon). Record each step
-      as pass or fail in the checklist, including: account B's connector machine picker doesn't show
-      account A's machine; a `member` of the team organization sees the switch-organization message on
-      `/cli-login`.
-- [ ] **Step 3:** Fix the guide wherever the walk-through disagreed. Commit:
-      `docs: add team self-serve setup guide`.
+- [x] **Steps 1–3 (2026-12-09):** `docs/team-setup.md` written and walked through on a local
+      production build with an admin, two invited members and three daemons. Results are in
+      `docs/qa/team-setup/2026-12-checklist.md`. Members were refused at `/cli-login` from the team
+      organization, and each connector picker listed only that person's machines. One correction
+      came from the walk: `paseo hub connect` grants no permission by default. The guide now uses
+      `paseo hub connect <origin> --permission hub.execute` and documents
+      `paseo hub permissions grant hub.execute`. The README links the guide.
 
 ### Task 5: Verify hosted MCP clients against the connector
 
