@@ -43,25 +43,6 @@ export interface ProviderEventReceiptSummary {
   droppedReason: string | null;
 }
 
-/** One run as an organization overview reads it: what fired, what happened, and which agent ran. */
-export interface OrganizationRunRecord {
-  id: string;
-  /** The trigger's name as the user wrote it, never the internal name of one of its events. */
-  triggerName: string;
-  provider: ProviderEventReceiptRecord["provider"];
-  source: string;
-  status: TriggerRunRecord["status"];
-  receivedAt: Date;
-  /** The agent the dispatched launch intent named; null before dispatch or when nothing launched. */
-  agent: { provider: string; model: string | null } | null;
-}
-
-/** How many events a provider delivered that no trigger was listening for. */
-export interface UnroutedProviderEventCount {
-  provider: ProviderEventReceiptRecord["provider"];
-  count: number;
-}
-
 export interface ProviderEventRouteSnapshot {
   projectId: string;
   configurationRevisionId: string;
@@ -762,6 +743,12 @@ export interface AcceptedTriggerRunRecord extends TriggerRunEvidence {
   terminalNotificationPendingAt: Date | null;
   terminalNotificationDeliveredAt: Date | null;
   terminalNotificationLeaseExpiresAt: Date | null;
+  /** Delivery attempts started, counted when an attempt claims the notification. */
+  terminalNotificationAttempts: number;
+  /** A failed attempt's backoff: the notification is not claimed again before this time. */
+  terminalNotificationNextAttemptAt: Date | null;
+  /** Set when delivery stopped for good, after a permanent failure or the last attempt. */
+  terminalNotificationAbandonedAt: Date | null;
   completedAt: Date | null;
 }
 
@@ -807,6 +794,14 @@ export interface WorkflowWakeupRecord {
   availableAt: Date;
   leaseExpiresAt: Date | null;
   leasedBeforeClaim: boolean;
+  /** The offline daemon this run waits for; `availableAt` is then only the retry. */
+  waitingForDaemonId: string | null;
+}
+
+export interface WorkflowWakeupDaemonDeferral {
+  daemonId: string;
+  releasedAt: Date;
+  retryAt: Date;
 }
 
 export interface CreateAcceptedTriggerRunInput {
@@ -1159,6 +1154,13 @@ export interface SaveOrganizationTriggerInput {
   routes: readonly OrganizationTriggerRoute[];
 }
 
+/** A saved trigger, and what the save created that is shown only once. */
+export interface SavedOrganizationTrigger {
+  trigger: OrganizationTriggerRecord;
+  /** The plaintext bearer secret of a webhook endpoint this save created. Only its hash is stored. */
+  initialWebhookSecret?: string;
+}
+
 export interface SwitchProjectConfigurationToManualInput {
   projectId: string;
   userId: string;
@@ -1223,6 +1225,7 @@ export interface TerminateMachineFields {
 
 export interface Database {
   readonly connector: import("../paseo-connector/contracts.js").ConnectorStore;
+  readonly activity: import("../activity/index.js").ActivityStore;
   readonly executionAuthority: import("../execution-authority/index.js").ExecutionAuthorityStore;
   readonly webhooks: import("../triggers/webhook/index.js").WebhookStore;
   readonly schedules: import("../triggers/schedule/index.js").ScheduleStore;
@@ -1267,11 +1270,17 @@ export interface Database {
   findAgentExecutionByWorkflowStepRunId(
     stepRunId: string,
   ): Promise<AgentExecutionRecord | undefined>;
-  releaseWorkflowWakeup(triggerRunId: string, now: Date, claimedLease: Date): Promise<void>;
+  /** Release a claimed wakeup whose daemon is offline, until it connects or the retry is due. */
+  deferWorkflowWakeupForDaemon(
+    triggerRunId: string,
+    claimedLease: Date,
+    deferral: WorkflowWakeupDaemonDeferral,
+  ): Promise<void>;
+  /** Claim an available wakeup, or one waiting for a daemon in `dispatchableDaemonIds`. */
   claimWorkflowWakeup(
     now: Date,
     leaseMs: number,
-    excludedRunIds?: readonly string[],
+    dispatchableDaemonIds?: readonly string[],
   ): Promise<WorkflowWakeupRecord | undefined>;
   wakeWorkflowRun(triggerRunId: string, availableAt: Date): Promise<void>;
   deleteWorkflowWakeup(triggerRunId: string): Promise<void>;
@@ -1310,15 +1319,20 @@ export interface Database {
   ): Promise<
     { stepRun: WorkflowStepRunRecord; run: TriggerRunRecord; transitioned: boolean } | undefined
   >;
+  /** Leases the oldest due notification and counts the attempt it starts. */
   claimPendingWorkflowRunTerminalNotification(
     now: Date,
     leaseMs: number,
-  ): Promise<TriggerRunRecord | undefined>;
+  ): Promise<AcceptedTriggerRunRecord | undefined>;
   markWorkflowRunTerminalNotificationDelivered(
     triggerRunId: string,
     deliveredAt: Date,
     reactionState: JsonValue | null,
   ): Promise<void>;
+  /** Releases a failed attempt's lease and holds the notification until `nextAttemptAt`. */
+  retryWorkflowRunTerminalNotification(triggerRunId: string, nextAttemptAt: Date): Promise<void>;
+  /** Stops delivering the notification. It is never claimed again. */
+  abandonWorkflowRunTerminalNotification(triggerRunId: string, abandonedAt: Date): Promise<void>;
   setWorkflowRunReactionState(
     triggerRunId: string,
     reactionState: JsonValue | null,
@@ -1562,10 +1576,7 @@ export interface Database {
     triggerId: string,
     revisionId: string,
   ): Promise<OrganizationTriggerRevisionRecord | undefined>;
-  findOrganizationTriggerMigrationRevision(
-    triggerId: string,
-  ): Promise<OrganizationTriggerRevisionRecord | undefined>;
-  saveOrganizationTrigger(input: SaveOrganizationTriggerInput): Promise<OrganizationTriggerRecord>;
+  saveOrganizationTrigger(input: SaveOrganizationTriggerInput): Promise<SavedOrganizationTrigger>;
   listProjectsForOrganization(organizationId: string): Promise<ProjectRecord[]>;
   findProjectForOrganization(
     organizationId: string,
@@ -1636,24 +1647,6 @@ export interface Database {
     connectionId: string,
     repositoryId: number,
   ): Promise<GitHubConfigurationTarget[]>;
-  listUnroutedProviderEventsForOrganization(
-    organizationId: string,
-  ): Promise<ProviderEventReceiptSummary[]>;
-  /** Newest first, every run the organization's triggers started at or after `since`. */
-  listOrganizationRunsSince(
-    organizationId: string,
-    since: Date,
-    limit: number,
-  ): Promise<OrganizationRunRecord[]>;
-  /**
-   * Events received at or after `since` that were dropped because no trigger listens for them
-   * (`no_project_route`, `no_trigger_for_source`), counted per provider. A filter that declined
-   * an event is a trigger listening, so those drops are not counted.
-   */
-  countUnroutedProviderEventsSince(
-    organizationId: string,
-    since: Date,
-  ): Promise<UnroutedProviderEventCount[]>;
   /** The user's stored role in the organization, or undefined when they are not a member. */
   organizationMemberRole(userId: string, organizationId: string): Promise<string | undefined>;
   startConnectionAttempt(input: StartConnectionAttemptInput): Promise<void>;

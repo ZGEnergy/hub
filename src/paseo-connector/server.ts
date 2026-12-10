@@ -1,13 +1,11 @@
-import { Server } from "@modelcontextprotocol/sdk/server/index.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
-  CallToolRequestSchema,
-  ErrorCode,
-  ListToolsRequestSchema,
-  McpError,
+  createMcpHandler,
+  ProtocolError,
+  ProtocolErrorCode,
+  Server,
   type CallToolResult,
   type Tool,
-} from "@modelcontextprotocol/sdk/types.js";
+} from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { reportFailure } from "../failures/index.js";
 import { registerResponseLifecycle } from "../http/response-lifecycle.js";
@@ -85,33 +83,26 @@ export async function handlePaseoConnectorMcp(
     }
   }
 
-  const server = connectorMcpServer(service, principal);
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    // Omitting sessionIdGenerator is the SDK's stateless-mode setting.
-    enableJsonResponse: true,
-    enableDnsRebindingProtection: false,
+  // Fresh per-request servers answer both protocol eras: 2026-07-28 requests directly, and
+  // 2025-era clients that open with `initialize` through the SDK's stateless fallback.
+  const handler = createMcpHandler(() => connectorMcpServer(service, principal), {
+    legacy: "stateless",
   });
   let lifecycleRegistered = false;
-  // Closing only releases this request's server and transport. A disconnect, a client-side
-  // pause or an MCP request cancellation is never agent cancellation.
+  // Closing only releases this request's handler. A disconnect, a client-side pause or an MCP
+  // request cancellation is never agent cancellation.
   const close = async (): Promise<void> => {
-    for (const [resource, closeOne] of [
-      ["server", () => server.close()],
-      ["transport", () => transport.close()],
-    ] as const) {
-      try {
-        await closeOne();
-      } catch (error) {
-        reportFailure(error, {
-          operation: `paseo_connector.mcp.${resource}.close`,
-          component: CONNECTOR,
-        });
-      }
+    try {
+      await handler.close();
+    } catch (error) {
+      reportFailure(error, {
+        operation: "paseo_connector.mcp.handler.close",
+        component: CONNECTOR,
+      });
     }
   };
   try {
-    await server.connect(transport);
-    const response = await transport.handleRequest(request);
+    const response = await handler.fetch(request);
     lifecycleRegistered = true;
     return registerResponseLifecycle(response, { onFinish: close, onAbort: close });
   } finally {
@@ -339,12 +330,13 @@ function connectorMcpServer(service: ConnectorService, principal: ConnectorPrinc
     { name: "paseo-agent-connector", title: CONNECTOR_PRODUCT_NAME, version: "1.0.0" },
     { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS },
   );
-  server.setRequestHandler(ListToolsRequestSchema, () => ({
+  server.setRequestHandler("tools/list", () => ({
     tools: TOOLS.map((tool) => tool.definition),
   }));
-  server.setRequestHandler(CallToolRequestSchema, async (call): Promise<CallToolResult> => {
+  server.setRequestHandler("tools/call", async (call): Promise<CallToolResult> => {
     const tool = TOOLS.find((candidate) => candidate.definition.name === call.params.name);
-    if (tool === undefined) throw new McpError(ErrorCode.InvalidParams, "Unknown tool");
+    if (tool === undefined)
+      throw new ProtocolError(ProtocolErrorCode.InvalidParams, "Unknown tool");
     try {
       return await tool.call(service, principal, call.params.arguments ?? {});
     } catch (error) {
@@ -395,7 +387,9 @@ function inputSchemaOf(
       typeof value === "object" ? [[key, { ...value, ...pick(descriptions, key) }] as const] : [],
     ),
   );
-  return { ...json, type: "object", properties };
+  // Zod emits plain JSON for every schema node; the SDK types a tool schema as JSON values only.
+  // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
+  return { ...json, type: "object", properties } as Tool["inputSchema"];
 }
 
 function pick(descriptions: Record<string, string>, key: string): { description?: string } {

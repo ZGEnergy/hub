@@ -13,14 +13,12 @@ import {
   primaryKey,
   text,
   timestamp,
-  unique,
   uniqueIndex,
   uuid,
 } from "drizzle-orm/pg-core";
 import type { LaunchMachineIntent } from "../dispatcher/launch-machine-intent.js";
 import { INVITATION_ROLES, ORGANIZATION_ROLES } from "../auth/organization-contract.js";
 import { API_KEY_SCOPES } from "../auth/api-key-contract.js";
-import type { ConnectorScope } from "../paseo-connector/contracts.js";
 
 export { INVITATION_ROLES, ORGANIZATION_ROLES };
 
@@ -42,6 +40,14 @@ export type MachineSource =
 
 export const machineStatus = pgEnum("machine_status", MACHINE_STATUSES);
 export const agentExecutionStatus = pgEnum("agent_execution_status", AGENT_EXECUTION_STATUSES);
+
+/**
+ * The drop codes Activity lists as unmatched events. Spelled as SQL once, so both partial indexes
+ * and the queries that must match their predicate to use them agree.
+ */
+const UNMATCHED_DROP_REASONS = sql.raw(
+  "'no_project_route', 'no_trigger_for_source', 'trigger_filters_rejected', 'configuration_unavailable'",
+);
 
 export const providerEventReceipts = pgTable(
   "provider_event_receipts",
@@ -88,6 +94,14 @@ export const providerEventReceipts = pgTable(
       table.connectionId,
       table.resourceId,
     ),
+    // Activity's unmatched-events list reads only dropped receipts, newest first. Partial, so the
+    // index stays the size of the drops rather than of every delivery the organization receives.
+    index("provider_event_receipts_org_unmatched_received_idx")
+      .on(table.organizationId, table.receivedAt.desc(), table.id.desc())
+      .where(sql`${table.droppedReason} in (${UNMATCHED_DROP_REASONS})`),
+    index("provider_event_receipts_org_provider_unmatched_received_idx")
+      .on(table.organizationId, table.provider, table.receivedAt.desc(), table.id.desc())
+      .where(sql`${table.droppedReason} in (${UNMATCHED_DROP_REASONS})`),
     check(
       "provider_event_receipts_provider_check",
       sql`${table.provider} in ('github', 'slack', 'discord', 'linear', 'manual', 'schedule', 'webhook')`,
@@ -442,6 +456,13 @@ export const triggerRuns = pgTable(
     terminalNotificationLeaseExpiresAt: timestamp("terminal_notification_lease_expires_at", {
       withTimezone: true,
     }),
+    terminalNotificationAttempts: integer("terminal_notification_attempts").notNull().default(0),
+    terminalNotificationNextAttemptAt: timestamp("terminal_notification_next_attempt_at", {
+      withTimezone: true,
+    }),
+    terminalNotificationAbandonedAt: timestamp("terminal_notification_abandoned_at", {
+      withTimezone: true,
+    }),
     rejection: jsonb(),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
     completedAt: timestamp("completed_at", { withTimezone: true }),
@@ -454,6 +475,17 @@ export const triggerRuns = pgTable(
     ),
     index("trigger_runs_status_deadline_idx").on(table.status, table.deadlineAt),
     index("trigger_runs_project_created_idx").on(table.projectId, table.createdAt.desc()),
+    index("trigger_runs_org_created_idx").on(
+      table.organizationId,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
+    index("trigger_runs_org_status_created_idx").on(
+      table.organizationId,
+      table.status,
+      table.createdAt.desc(),
+      table.id.desc(),
+    ),
     index("trigger_runs_terminal_notification_idx").on(
       table.terminalNotificationDeliveredAt,
       table.terminalNotificationLeaseExpiresAt,
@@ -552,9 +584,17 @@ export const workflowWakeups = pgTable(
     triggerRunId: uuid("trigger_run_id").primaryKey(),
     availableAt: timestamp("available_at", { withTimezone: true }).notNull(),
     leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+    /**
+     * Set while the run waits for an offline daemon. A worker holding that daemon's connection
+     * claims the wakeup before `available_at`, which is only the retry for everyone else.
+     */
+    waitingForDaemonId: uuid("waiting_for_daemon_id"),
   },
   (table) => [
     index("workflow_wakeups_available_lease_idx").on(table.availableAt, table.leaseExpiresAt),
+    index("workflow_wakeups_waiting_daemon_idx")
+      .on(table.waitingForDaemonId)
+      .where(sql`${table.waitingForDaemonId} is not null`),
     foreignKey({
       columns: [table.triggerRunId],
       foreignColumns: [triggerRuns.id],
@@ -753,6 +793,7 @@ export const agentExecutions = pgTable(
     index("agent_executions_machine_id_idx").on(table.machineId),
     index("agent_executions_project_started_at_idx").on(table.projectId, table.startedAt.desc()),
     index("agent_executions_status_idx").on(table.status),
+    index("agent_executions_workflow_step_run_idx").on(table.workflowStepRunId),
     check(
       "agent_executions_hub_action_check",
       sql`${table.hubAction} is null or ${table.hubAction} in ('interrupt', 'archive')`,
@@ -1461,7 +1502,7 @@ export const organizationBillingCustomers = pgTable("organization_billing_custom
   updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
 });
 
-/** Scheduling owns recurrence and one active run across revisions and disable/re-enable. */
+/** Scheduling owns recurrence and the next occurrence across revisions and disable/re-enable. */
 export const triggerSchedules = pgTable(
   "trigger_schedules",
   {
@@ -1470,6 +1511,8 @@ export const triggerSchedules = pgTable(
       .references(() => organizationTriggers.id, { onDelete: "cascade" }),
     recurrence: jsonb(),
     nextAt: timestamp("next_at", { withTimezone: true }),
+    // COMPAT(schedule-active-run): unused since max_concurrency (0.13). It stays one release so an
+    // older Hub can still write it during a rollback or rolling deploy. Drop it in the next release.
     activeRunId: uuid("active_run_id").references(() => triggerRuns.id, { onDelete: "set null" }),
   },
   (table) => [index("trigger_schedules_due_idx").on(table.nextAt)],
@@ -1503,295 +1546,3 @@ export const executionCredentialLeases = pgTable(
   },
   (table) => [index("execution_credential_leases_execution_idx").on(table.executionId)],
 );
-
-export const connectorConnections = pgTable(
-  "connector_connections",
-  {
-    id: uuid().primaryKey(),
-    ownerUserId: text("owner_user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    organizationId: text("organization_id")
-      .notNull()
-      .references(() => organizations.id, { onDelete: "cascade" }),
-    daemonId: uuid("daemon_id").notNull(),
-    workingDirectory: text("working_directory").notNull(),
-    scopes: text().array().$type<readonly ConnectorScope[]>().notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
-    activatedAt: timestamp("activated_at", { withTimezone: true }),
-    revokedAt: timestamp("revoked_at", { withTimezone: true }),
-  },
-  (table) => [
-    // Targets of the composite foreign keys that force child rows to carry their connection's identity.
-    // Constraints, not indexes: the generated migration creates them with the table, before any foreign key.
-    unique("connector_connections_identity_unique").on(
-      table.id,
-      table.ownerUserId,
-      table.organizationId,
-      table.daemonId,
-    ),
-    unique("connector_connections_id_owner_unique").on(table.id, table.ownerUserId),
-    index("connector_connections_owner_created_idx").on(table.ownerUserId, table.createdAt.desc()),
-    index("connector_connections_daemon_idx").on(table.daemonId, table.organizationId),
-    foreignKey({
-      columns: [table.daemonId, table.organizationId],
-      foreignColumns: [daemons.id, daemons.organizationId],
-      name: "connector_connections_daemon_organization_fk",
-    }).onDelete("cascade"),
-    check(
-      "connector_connections_scopes_check",
-      sql`${table.scopes} <@ ARRAY['paseo:read', 'paseo:run', 'paseo:cancel']::text[] and cardinality(${table.scopes}) > 0`,
-    ),
-  ],
-);
-
-export const connectorConsentFlows = pgTable(
-  "connector_consent_flows",
-  {
-    id: uuid().primaryKey(),
-    sessionId: text("session_id").notNull(),
-    ownerUserId: text("owner_user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    authorizationFingerprint: text("authorization_fingerprint").notNull(),
-    connectionId: uuid("connection_id").notNull(),
-    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-    consumedAt: timestamp("consumed_at", { withTimezone: true }),
-  },
-  (table) => [
-    index("connector_consent_flows_owner_session_idx").on(table.ownerUserId, table.sessionId),
-    index("connector_consent_flows_connection_idx").on(table.connectionId),
-    foreignKey({
-      columns: [table.connectionId, table.ownerUserId],
-      foreignColumns: [connectorConnections.id, connectorConnections.ownerUserId],
-      name: "connector_consent_flows_connection_owner_fk",
-    }).onDelete("cascade"),
-  ],
-);
-
-export const connectorOperations = pgTable(
-  "connector_operations",
-  {
-    id: uuid().primaryKey(),
-    connectionId: uuid("connection_id").notNull(),
-    ownerUserId: text("owner_user_id").notNull(),
-    organizationId: text("organization_id").notNull(),
-    daemonId: uuid("daemon_id").notNull(),
-    kind: text().$type<"launch" | "message">().notNull(),
-    requestKey: text("request_key").notNull(),
-    requestFingerprint: text("request_fingerprint").notNull(),
-    creationKey: text("creation_key"),
-    messageId: text("message_id").notNull(),
-    agentId: text("agent_id"),
-    workspaceId: text("workspace_id"),
-    state: text()
-      .$type<"creating" | "created" | "accepted" | "failed" | "outcome_unknown">()
-      .notNull(),
-    errorCode: text("error_code"),
-  },
-  (table) => [
-    uniqueIndex("connector_operations_connection_request_key_unique").on(
-      table.connectionId,
-      table.requestKey,
-    ),
-    unique("connector_operations_identity_unique").on(
-      table.id,
-      table.connectionId,
-      table.ownerUserId,
-      table.organizationId,
-      table.daemonId,
-    ),
-    foreignKey({
-      columns: [table.connectionId, table.ownerUserId, table.organizationId, table.daemonId],
-      foreignColumns: [
-        connectorConnections.id,
-        connectorConnections.ownerUserId,
-        connectorConnections.organizationId,
-        connectorConnections.daemonId,
-      ],
-      name: "connector_operations_connection_identity_fk",
-    }).onDelete("cascade"),
-    foreignKey({
-      columns: [table.daemonId, table.organizationId],
-      foreignColumns: [daemons.id, daemons.organizationId],
-      name: "connector_operations_daemon_organization_fk",
-    }).onDelete("cascade"),
-    check("connector_operations_kind_check", sql`${table.kind} in ('launch', 'message')`),
-    check(
-      "connector_operations_state_check",
-      sql`${table.state} in ('creating', 'created', 'accepted', 'failed', 'outcome_unknown')`,
-    ),
-  ],
-);
-
-export const connectorAgents = pgTable(
-  "connector_agents",
-  {
-    id: uuid().defaultRandom().primaryKey(),
-    connectionId: uuid("connection_id").notNull(),
-    ownerUserId: text("owner_user_id").notNull(),
-    organizationId: text("organization_id").notNull(),
-    daemonId: uuid("daemon_id").notNull(),
-    agentId: text("agent_id").notNull(),
-    workspaceId: text("workspace_id").notNull(),
-    launchOperationId: uuid("launch_operation_id").notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
-  },
-  (table) => [
-    // A daemon agent has exactly one owner: a second connection cannot claim it.
-    uniqueIndex("connector_agents_daemon_agent_unique").on(table.daemonId, table.agentId),
-    uniqueIndex("connector_agents_launch_operation_unique").on(table.launchOperationId),
-    index("connector_agents_connection_idx").on(table.connectionId, table.createdAt),
-    foreignKey({
-      columns: [table.connectionId, table.ownerUserId, table.organizationId, table.daemonId],
-      foreignColumns: [
-        connectorConnections.id,
-        connectorConnections.ownerUserId,
-        connectorConnections.organizationId,
-        connectorConnections.daemonId,
-      ],
-      name: "connector_agents_connection_identity_fk",
-    }).onDelete("cascade"),
-    foreignKey({
-      columns: [
-        table.launchOperationId,
-        table.connectionId,
-        table.ownerUserId,
-        table.organizationId,
-        table.daemonId,
-      ],
-      foreignColumns: [
-        connectorOperations.id,
-        connectorOperations.connectionId,
-        connectorOperations.ownerUserId,
-        connectorOperations.organizationId,
-        connectorOperations.daemonId,
-      ],
-      name: "connector_agents_operation_identity_fk",
-    }).onDelete("cascade"),
-    foreignKey({
-      columns: [table.daemonId, table.organizationId],
-      foreignColumns: [daemons.id, daemons.organizationId],
-      name: "connector_agents_daemon_organization_fk",
-    }).onDelete("cascade"),
-  ],
-);
-
-/*
- * Better Auth OAuth-provider (@better-auth/oauth-provider 1.6.23) and JWT plugin models, mapped
- * field for field from the installed packages' plugin schemas. Better Auth generates the text ids;
- * unspecified fields are required and unspecified reference deletes cascade, as Better Auth defaults.
- */
-export const oauthClients = pgTable(
-  "oauth_client",
-  {
-    id: text().primaryKey(),
-    clientId: text("client_id").notNull().unique(),
-    clientSecret: text("client_secret"),
-    disabled: boolean().default(false),
-    skipConsent: boolean("skip_consent"),
-    enableEndSession: boolean("enable_end_session"),
-    subjectType: text("subject_type"),
-    scopes: text().array(),
-    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
-    createdAt: timestamp("created_at", { withTimezone: true }),
-    updatedAt: timestamp("updated_at", { withTimezone: true }),
-    name: text(),
-    uri: text(),
-    icon: text(),
-    contacts: text().array(),
-    tos: text(),
-    policy: text(),
-    softwareId: text("software_id"),
-    softwareVersion: text("software_version"),
-    softwareStatement: text("software_statement"),
-    redirectUris: text("redirect_uris").array().notNull(),
-    postLogoutRedirectUris: text("post_logout_redirect_uris").array(),
-    tokenEndpointAuthMethod: text("token_endpoint_auth_method"),
-    grantTypes: text("grant_types").array(),
-    responseTypes: text("response_types").array(),
-    public: boolean(),
-    type: text(),
-    requirePKCE: boolean("require_pkce"),
-    referenceId: text("reference_id"),
-    metadata: jsonb(),
-  },
-  (table) => [index("oauth_client_user_id_idx").on(table.userId)],
-);
-
-export const oauthRefreshTokens = pgTable(
-  "oauth_refresh_token",
-  {
-    id: text().primaryKey(),
-    token: text().notNull().unique(),
-    clientId: text("client_id")
-      .notNull()
-      .references(() => oauthClients.clientId, { onDelete: "cascade" }),
-    sessionId: text("session_id").references(() => sessions.id, { onDelete: "set null" }),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id, { onDelete: "cascade" }),
-    referenceId: text("reference_id"),
-    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
-    revoked: timestamp({ withTimezone: true }),
-    authTime: timestamp("auth_time", { withTimezone: true }),
-    scopes: text().array().notNull(),
-  },
-  (table) => [
-    index("oauth_refresh_token_client_id_idx").on(table.clientId),
-    index("oauth_refresh_token_session_id_idx").on(table.sessionId),
-    index("oauth_refresh_token_user_id_idx").on(table.userId),
-  ],
-);
-
-export const oauthAccessTokens = pgTable(
-  "oauth_access_token",
-  {
-    id: text().primaryKey(),
-    token: text().notNull().unique(),
-    clientId: text("client_id")
-      .notNull()
-      .references(() => oauthClients.clientId, { onDelete: "cascade" }),
-    sessionId: text("session_id").references(() => sessions.id, { onDelete: "set null" }),
-    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
-    referenceId: text("reference_id"),
-    refreshId: text("refresh_id").references(() => oauthRefreshTokens.id, { onDelete: "cascade" }),
-    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
-    scopes: text().array().notNull(),
-  },
-  (table) => [
-    index("oauth_access_token_client_id_idx").on(table.clientId),
-    index("oauth_access_token_session_id_idx").on(table.sessionId),
-    index("oauth_access_token_user_id_idx").on(table.userId),
-    index("oauth_access_token_refresh_id_idx").on(table.refreshId),
-  ],
-);
-
-export const oauthConsents = pgTable(
-  "oauth_consent",
-  {
-    id: text().primaryKey(),
-    clientId: text("client_id")
-      .notNull()
-      .references(() => oauthClients.clientId, { onDelete: "cascade" }),
-    userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
-    referenceId: text("reference_id"),
-    scopes: text().array().notNull(),
-    createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
-    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
-  },
-  (table) => [
-    index("oauth_consent_client_id_idx").on(table.clientId),
-    index("oauth_consent_user_id_idx").on(table.userId),
-  ],
-);
-
-export const jwks = pgTable("jwks", {
-  id: text().primaryKey(),
-  publicKey: text("public_key").notNull(),
-  privateKey: text("private_key").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
-  expiresAt: timestamp("expires_at", { withTimezone: true }),
-});

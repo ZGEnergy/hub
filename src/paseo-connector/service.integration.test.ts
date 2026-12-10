@@ -248,6 +248,7 @@ class DaemonDouble implements AgentConnection {
 function daemonConnection(daemon: DaemonDouble): DaemonConnection {
   return {
     agents: daemon,
+    listProjects: async () => [],
     async getProviderSnapshot({ cwd }) {
       daemon.calls.push({ method: "snapshot", args: [cwd] });
       return {

@@ -9,8 +9,7 @@ import {
   type Request,
 } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
-import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Client as McpClient, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { WebSocket, type RawData } from "ws";
 import { z } from "zod";
 import { dump } from "js-yaml";
@@ -94,6 +93,8 @@ export interface BuiltApplicationOptions {
   providerApplications?: boolean;
   /** Providers the instance environment configures, which the surface must render read-only. */
   environmentApps?: readonly ("github" | "slack" | "discord" | "linear")[];
+  /** Configures Google and GitHub sign-in with fixture OAuth clients. Default: neither. */
+  socialSignIn?: boolean;
   /** Run the built app with direct local TLS for provider journeys that require real HTTPS. */
   https?: boolean;
   /** Terminate HTTPS at a trusted proxy and intentionally omit PASEO_HUB_APP_URL. */
@@ -106,6 +107,57 @@ export interface BuiltApplicationOptions {
   /** Configures billing with the fixture Stripe catalog (the Free plan plus the one purchasable
    * plan). Default: unconfigured. */
   billing?: boolean;
+}
+
+async function expectSocialSignInOptions(page: Page): Promise<void> {
+  await expect(page.getByRole("button", { name: /^Continue with / })).toHaveText([
+    "Continue with Google",
+    "Continue with GitHub",
+  ]);
+  await expect(page.getByRole("separator").filter({ hasText: "or" })).toBeVisible();
+}
+
+/** Presses the provider's button and answers the browser's arrival at the provider. */
+async function continueWithProviderPage(
+  page: Page,
+  provider: "Google" | "GitHub",
+  providerOrigin: string,
+): Promise<URL> {
+  await page.route(`${providerOrigin}/**`, (route) =>
+    route.fulfill({ contentType: "text/html", body: "<title>Provider</title>" }),
+  );
+  await page.getByRole("button", { name: `Continue with ${provider}` }).click();
+  await page.waitForURL(`${providerOrigin}/**`);
+  return new URL(page.url());
+}
+
+/**
+ * Presses the provider's button, then comes Back the way the browser's back-forward cache brings
+ * the page back: with the state it left with, announced by `pageshow` with `persisted`.
+ * Playwright's request routing turns that cache off, so the provider answers 204, which keeps the
+ * browser on this page, and the step fires the restore itself.
+ */
+async function comeBackFromProviderPage(
+  page: Page,
+  provider: "Google" | "GitHub",
+  providerOrigin: string,
+): Promise<void> {
+  await page.route(`${providerOrigin}/**`, (route) => route.fulfill({ status: 204 }));
+  const button = page.getByRole("button", { name: `Continue with ${provider}` });
+  const leftForProvider = page.waitForResponse(`${providerOrigin}/**`);
+  await button.click();
+  await leftForProvider;
+  await expect(button).toBeDisabled();
+  await page.evaluate(() =>
+    window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })),
+  );
+  await page.unroute(`${providerOrigin}/**`);
+}
+
+/** Presses the provider's button while the request that starts the sign-in cannot reach Hub. */
+async function failToStartProviderSignIn(page: Page, provider: "Google" | "GitHub"): Promise<void> {
+  await page.route("**/api/auth/sign-in/social", (route) => route.abort(), { times: 1 });
+  await page.getByRole("button", { name: `Continue with ${provider}` }).click();
 }
 
 export interface Account {
@@ -292,6 +344,27 @@ export class PaseoHub {
     return `${this.primary.origin}/open/executions/${execution}`;
   }
 
+  /** The agent execution a dispatched run's newest step started, once the step records it. */
+  async executionOfRun(triggerRunId: string): Promise<string> {
+    const read = async () =>
+      z.array(z.object({ agent_execution_id: z.string().uuid() })).parse(
+        await this.queryDatabaseRows(
+          this.primary,
+          `select agent_execution_id from workflow_step_runs
+             where trigger_run_id = $1 and agent_execution_id is not null
+             order by ordinal desc limit 1`,
+          [triggerRunId],
+        ),
+      )[0]?.agent_execution_id;
+    await expect.poll(read).toBeDefined();
+    return (await read())!;
+  }
+
+  /** Follow an execution link's "View run in Hub" address, as the launcher page writes it. */
+  async viewRunFromExecutionLink(executionId: string): Promise<void> {
+    await this.page.goto(`${this.primary.origin}/open/executions/${executionId}?view=run`);
+  }
+
   async expectExecutionLinkRequiresSignIn(url: string): Promise<void> {
     const response = await this.requests.get(url, { maxRedirects: 0 });
     expect(response.status()).toBe(303);
@@ -327,11 +400,20 @@ export class PaseoHub {
     );
   }
 
-  async viewExecutionInHub(executionUrl: string): Promise<void> {
+  /**
+   * An execution no run started lands on its organization's Activity rather than an error. A
+   * session that signed in from the link has no organization chosen yet, so it chooses first and
+   * stays on the same address.
+   */
+  async viewExecutionInHub(organizationName: string): Promise<void> {
     await this.page.getByRole("link", { name: "View run in Hub" }).click();
-    await expect(this.page).toHaveURL(`${executionUrl}?view=run`);
-    await expect(this.page.getByRole("heading", { name: "Execution details" })).toBeVisible();
-    await expect(this.page.getByText("succeeded", { exact: true })).toBeVisible();
+    await expect(this.page).toHaveURL(/\/o\/[^/]+\/activity$/u);
+    await this.page
+      .getByRole("list", { name: "Organizations" })
+      .getByRole("button", { name: organizationName })
+      .click();
+    await expect(this.page).toHaveURL(/\/o\/[^/]+\/activity$/u);
+    await expect(this.page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
   }
 
   async expectExecutionLinkDenied(alias: string, url: string): Promise<void> {
@@ -458,7 +540,8 @@ export class PaseoHub {
       deliverSlackSocketMention: (eventId) => application.deliverSlackSocketMention(eventId),
       slackSocketEvidence: (eventId) => application.slackSocketEvidence(eventId),
       restart: () => application.restart(),
-      connectDaemon: () => this.enrollOperatorDaemon(application),
+      connectDaemon: () => this.enrollOperatorDaemon(application, { connect: true }),
+      enrollOfflineDaemon: () => this.enrollOperatorDaemon(application, { connect: false }),
       openMember: async (member) => {
         const memberContext = await this.browser.newContext();
         const memberPage = await memberContext.newPage();
@@ -562,7 +645,8 @@ export class PaseoHub {
       await page.goto(application.origin);
       await expect(page.getByRole("heading", { name: "Sign in to Paseo Hub" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Create an account" })).toHaveCount(0);
-      await expect(page.getByText("Paseo Hub isn't accepting new accounts.")).toBeVisible();
+      await expect(page.getByText("Paseo Hub isn't accepting new accounts")).toBeVisible();
+      await expect(page.getByRole("button", { name: /^Continue with / })).toHaveCount(0);
       await expectAccessible(page);
       const response = await page.evaluate(async (origin) => {
         const result = await fetch(`${origin}/api/auth/sign-up/email`, {
@@ -577,6 +661,61 @@ export class PaseoHub {
         return { status: result.status, body: await result.json() };
       }, application.origin);
       expect(response).toEqual({ status: 403, body: { error: "registration_closed" } });
+    } finally {
+      await context.close();
+    }
+  }
+
+  /**
+   * A provider sign-in started from a deep link comes back to that link. The provider itself is
+   * outside the test: the browser's trip to it is answered here, and the provider's refusal is
+   * replayed as the callback it would send.
+   */
+  async proveSocialSignInReturnsToItsPage(): Promise<void> {
+    const application = await this.startApplication({
+      databaseProfile: "fresh",
+      registrationMode: "open",
+      socialSignIn: true,
+    });
+    const context = await this.browser.newContext();
+    const page = await context.newPage();
+    const deepLink = `${application.origin}/cli-login?code=ABCD-EFGH`;
+    try {
+      await page.goto(deepLink);
+      await expect(page.getByRole("heading", { name: "Sign in to Paseo Hub" })).toBeVisible();
+      await expectSocialSignInOptions(page);
+      await page.getByRole("button", { name: "Create an account" }).click();
+      await expect(page.getByRole("heading", { name: "Create an account" })).toBeVisible();
+      await expectSocialSignInOptions(page);
+      await expectAccessible(page);
+      await page.getByRole("button", { name: "Sign in", exact: true }).click();
+
+      await comeBackFromProviderPage(page, "GitHub", "https://github.com");
+      await expect(page).toHaveURL(deepLink);
+      await expect(page.getByRole("button", { name: "Continue with GitHub" })).toBeEnabled();
+      await expect(page.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
+
+      await failToStartProviderSignIn(page, "GitHub");
+      await expect(page.getByRole("alert")).toHaveText(
+        "Hub couldn't start that sign-in. Check your connection and try again",
+      );
+      const signInForm = page.getByRole("form", { name: "Sign in" });
+      await signInForm.getByLabel("Email").fill("nobody@example.com");
+      await signInForm.getByLabel("Password").fill("not-the-password");
+      await signInForm.getByRole("button", { name: "Sign in" }).click();
+      await expect(page.getByRole("alert")).toHaveText("The email or password is incorrect.");
+
+      const authorization = await continueWithProviderPage(page, "GitHub", "https://github.com");
+      expect(authorization.searchParams.get("redirect_uri")).toBe(
+        `${application.origin}/api/auth/callback/github`,
+      );
+      const refusal = new URL(`${application.origin}/api/auth/callback/github`);
+      refusal.searchParams.set("state", authorization.searchParams.get("state") ?? "");
+      refusal.searchParams.set("error", "access_denied");
+      await page.goto(refusal.toString());
+      await expect(page).toHaveURL(`${deepLink}&error=access_denied`);
+      await expect(page.getByRole("alert")).toHaveText("Sign-in was canceled");
+      await expectSocialSignInOptions(page);
     } finally {
       await context.close();
     }
@@ -599,7 +738,7 @@ export class PaseoHub {
       });
       await expect(page.getByRole("heading", { name: "Choose an organization" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Create an organization" })).toHaveCount(0);
-      await expect(page.getByText("Ask an organization owner to invite you.")).toBeVisible();
+      await expect(page.getByText("Ask an organization owner to invite you")).toBeVisible();
       await expectAccessible(page);
       const response = await page.evaluate(async (origin) => {
         const result = await fetch(`${origin}/api/auth/paseo/create-organization`, {
@@ -1534,7 +1673,7 @@ export class PaseoHub {
       // GitHub installed on acme-inc before the expired return reached Hub; the next attempt
       // installs on the other account octo owns.
       const replayed = await user.beginProviderConnection("github", "orbit-inc");
-      await user.expectConnectionReturnConnected(replayed, "GitHub connected.");
+      await user.expectConnectionReturnConnected(replayed, "GitHub connected");
       await user.expectConnectionReturnUnavailable(replayed);
     } finally {
       await context.close();
@@ -1595,7 +1734,7 @@ export class PaseoHub {
       await user.createAnotherOrganization("Stale Orbit");
       await user.expectConnectionReturnConnectedForOrganization(
         staleGitHub,
-        "GitHub connected.",
+        "GitHub connected",
         "Stale Acme",
       );
       await user.chooseOrganization("Stale Orbit");
@@ -1925,7 +2064,7 @@ export class PaseoHub {
   async approveCliLogin(alias: string): Promise<void> {
     const request = await this.startRegistrationRequest("CLI login");
     const user = this.requireUser(alias);
-    await user.openCliLoginApproval(request.verificationUrl, "Acme");
+    await user.openCliLoginApproval(request.verificationUrl, "Acme", request.userCode);
     await user.approveCliLogin();
     await this.queryDatabase(
       this.primary,
@@ -1952,7 +2091,11 @@ export class PaseoHub {
 
   async denyCliLogin(alias: string): Promise<void> {
     const request = await this.startRegistrationRequest("CLI login");
-    await this.requireUser(alias).openCliLoginApproval(request.verificationUrl, "Acme");
+    await this.requireUser(alias).openCliLoginApproval(
+      request.verificationUrl,
+      "Acme",
+      request.userCode,
+    );
     await this.requireUser(alias).denyCliLogin();
     const poll = await this.requests.post(`${this.primary.origin}/api/v1/cli-authorizations/poll`, {
       data: { deviceCode: request.deviceCode },
@@ -2084,6 +2227,20 @@ export class PaseoHub {
     return daemon.slug;
   }
 
+  /** The projects a connected daemon has open, which it then reports to the trigger editor. */
+  openDaemonProjects(daemon: string, projects: readonly DaemonProjectFixture[]): void {
+    const connection = this.providerDaemons.get(daemon);
+    if (connection === undefined) throw new Error("Provider daemon is not connected");
+    connection.openProjects(projects);
+  }
+
+  /** Leaves project listing unanswered on this daemon so the editor stays in its loading state. */
+  holdDaemonProjectList(daemon: string): void {
+    const connection = this.providerDaemons.get(daemon);
+    if (connection === undefined) throw new Error("Provider daemon is not connected");
+    connection.holdProjects();
+  }
+
   async launchSavedTrigger(name: string, apiKey: string): Promise<void> {
     const rows = z
       .array(z.object({ slug: z.string() }))
@@ -2107,16 +2264,55 @@ export class PaseoHub {
     expect(response.status()).toBe(200);
   }
 
+  /** The newest agent the daemon created was asked to start hidden, or visible, in Paseo. */
+  async expectProviderLaunchInBackground(daemon: string, background: boolean): Promise<void> {
+    const connection = this.providerDaemons.get(daemon);
+    if (connection === undefined) throw new Error("Provider daemon is not connected");
+    await connection.expectCreatedInBackground(background);
+  }
+
+  /**
+   * The `paseo://` link Paseo opens the newest run's agent with, built from what Hub stored: the
+   * daemon's server ID and the agent the daemon created.
+   */
+  async agentDeepLinkOfLatestRun(triggerName: string): Promise<string> {
+    const read = async () =>
+      z.array(z.object({ server_id: z.string(), daemon_agent_id: z.string() })).parse(
+        await this.queryDatabaseRows(
+          this.primary,
+          `select daemons.server_id, executions.daemon_agent_id
+               from trigger_runs runs
+               join workflow_step_runs steps on steps.trigger_run_id = runs.id
+               join agent_executions executions on executions.id = steps.agent_execution_id
+               join daemons on daemons.id = executions.daemon_id
+              where runs.configured_trigger_name = $1 and executions.daemon_agent_id is not null
+              order by runs.created_at desc, steps.ordinal desc limit 1`,
+          [triggerName],
+        ),
+      )[0];
+    await expect.poll(read).toBeDefined();
+    const row = (await read())!;
+    return `paseo://h/${encodeURIComponent(row.server_id)}/agent/${encodeURIComponent(row.daemon_agent_id)}`;
+  }
+
   async expectProviderLaunch(daemon: string, expected: Record<string, unknown>): Promise<void> {
     const connection = this.providerDaemons.get(daemon);
     if (connection === undefined) throw new Error("Provider daemon is not connected");
     await connection.expectCreatedConfiguration(expected);
   }
 
-  /** A finished or running run of a saved trigger, received `minutesAgo` minutes ago. */
+  /**
+   * A finished or running run of a saved trigger, received `minutesAgo` minutes ago. A run given
+   * `durationMinutes` completed that long after it started; a failed one may carry its reason.
+   */
   async seedTriggerRun(
     triggerName: string,
-    run: { minutesAgo: number; status: "running" | "succeeded" | "failed" },
+    run: {
+      minutesAgo: number;
+      status: "running" | "succeeded" | "failed";
+      durationMinutes?: number;
+      failureReason?: string;
+    },
   ): Promise<void> {
     const receivedAt = `now() - make_interval(mins => $3)`;
     await this.queryDatabase(
@@ -2137,11 +2333,19 @@ export class PaseoHub {
        )
        insert into trigger_runs
          (organization_id, project_id, configuration_revision_id, provider_event_receipt_id,
-          configured_trigger_name, status, prompt, deadline_at, created_at)
+          configured_trigger_name, status, prompt, deadline_at, created_at, completed_at,
+          failure_reason)
        select receipt.organization_id, trigger.project_id, trigger.revision_id, receipt.id, $1, $2,
-              'Handle the event.', now() + interval '1 hour', ${receivedAt}
+              'Handle the event.', now() + interval '1 hour', ${receivedAt},
+              ${receivedAt} + make_interval(mins => $4::int), $5
        from receipt, trigger`,
-      [triggerName, run.status, run.minutesAgo],
+      [
+        triggerName,
+        run.status,
+        run.minutesAgo,
+        run.durationMinutes ?? null,
+        run.failureReason ?? null,
+      ],
     );
   }
 
@@ -2667,14 +2871,17 @@ export class PaseoHub {
    * their organization and holding a live connection. The enrollment token is written straight
    * to the database because the CLI's own path through it is the Paseo repository's to prove.
    */
-  private async enrollOperatorDaemon(application: BuiltApplication): Promise<string> {
+  private async enrollOperatorDaemon(
+    application: BuiltApplication,
+    { connect }: { connect: boolean },
+  ): Promise<string> {
     const enrollmentToken = randomUUID();
     await application.issueDaemonEnrollment(
       createHash("sha256").update(enrollmentToken).digest("base64url"),
     );
     const daemon = new ContractDaemon(application, this.requests);
     await daemon.enroll(enrollmentToken);
-    await daemon.connect();
+    if (connect) await daemon.connect();
     return daemon.slug;
   }
 
@@ -2779,9 +2986,6 @@ export class PaseoHub {
       requestInit: { headers: capability.headers },
     });
     try {
-      // The SDK's getter is typed `string | undefined` while its Transport interface uses an
-      // exact-optional `sessionId?: string`; the runtime class is the SDK's official transport.
-      // @ts-expect-error upstream SDK exactOptionalPropertyTypes mismatch
       await client.connect(transport);
       const result = await client.callTool({ name: "finish_execution", arguments: {} });
       expect(result.isError).toBeUndefined();
@@ -2847,7 +3051,7 @@ class HubUser {
     await expect(this.page.getByRole("heading", { name: "Check your email" })).toBeVisible();
     await expect(
       this.page.getByText(
-        `Check ${account.email} for a verification link. If you receive one, open it to finish signing in. If you already verified your email, go back to sign in.`,
+        `Check ${account.email} for a verification link. Open it to finish signing in, or go back to sign in if already verified`,
       ),
     ).toBeVisible();
     expect((await this.application.accountEmail(account.email, "verification")).count).toBe(1);
@@ -2903,7 +3107,7 @@ class HubUser {
       await form.getByLabel("Email").fill(email);
       await form.getByRole("button", { name: "Send reset link" }).click();
       await expect(this.page.getByRole("status")).toHaveText(
-        "If an account exists for that email, a password reset link is on its way.",
+        "If an account exists for that email, a password reset link is on its way",
       );
     };
     await requestReset("missing-account@example.test");
@@ -3252,8 +3456,21 @@ class HubUser {
   }
 
   private async submitSignUp(account: Account): Promise<void> {
-    await this.page.getByRole("button", { name: "Create an account" }).click();
+    await this.switchToSignUp();
     await this.fillSignUpForm(account);
+  }
+
+  /**
+   * Creating an account is the sign-in form's second button, full width under Sign in, and
+   * signing in is the same button under Create account: the two sides of one decision.
+   */
+  private async switchToSignUp(): Promise<void> {
+    const signIn = this.page.getByRole("form", { name: "Sign in" });
+    await expect(signIn.getByRole("button")).toHaveText(["Sign in", "Create an account"]);
+    await signIn.getByRole("button", { name: "Create an account" }).click();
+    await expect(
+      this.page.getByRole("form", { name: "Create account" }).getByRole("button"),
+    ).toHaveText(["Create account", "Sign in"]);
   }
 
   private async submitInvitationSignUp(account: Account): Promise<void> {
@@ -3584,7 +3801,7 @@ class HubUser {
       // The dialog answers for itself and keeps what was typed, so the address is one press
       // away from being submitted again rather than gone.
       await expect(form.getByRole("alert")).toHaveText(
-        "Invitation not sentHub did not create the invitation. Check your connection and submit it again.",
+        "Invitation not sentHub did not create the invitation. Check your connection and submit it again",
       );
       await expect(form.getByLabel("Invitee email")).toHaveValue(invitationEmail);
       // The page behind a modal is out of the accessibility tree, so the team and the
@@ -3716,23 +3933,32 @@ class HubUser {
     await this.page.unroute(serverFunctions);
   }
 
-  async openCliLoginApproval(verificationUrl: string, organizationName: string): Promise<void> {
+  /**
+   * A prefilled link skips typing the code, so the summary shows it to match against the
+   * terminal before anything is approved.
+   */
+  async openCliLoginApproval(
+    verificationUrl: string,
+    organizationName: string,
+    userCode: string,
+  ): Promise<void> {
     await this.page.goto(verificationUrl);
     await expect(this.page.getByRole("heading", { name: "Approve CLI login" })).toBeVisible();
-    await expect(
-      this.page
-        .getByRole("region", { name: "Approve CLI login" })
-        .getByText(organizationName, { exact: true }),
-    ).toBeVisible();
+    const summary = this.page.getByRole("region", { name: "Approve CLI login" });
+    await expect(summary.getByText(organizationName, { exact: true })).toBeVisible();
+    await expect(summary).toContainText(`Verification code${userCode}`);
     await expect(this.page.getByText(/list projects.*enroll daemons.*manual runs/su)).toBeVisible();
   }
 
+  /** The terminal goes on to connect a daemon, so the way on is the list it will appear in. */
   async approveCliLogin(): Promise<void> {
     await this.page
       .getByRole("form", { name: "Approve CLI login" })
       .getByRole("button", { name: "Approve CLI login" })
       .click();
     await expect(this.page.getByRole("heading", { name: "CLI login approved" })).toBeVisible();
+    await this.page.getByRole("link", { name: "View daemons", exact: true }).click();
+    await expect(this.page.getByRole("heading", { name: "Daemons", level: 1 })).toBeVisible();
   }
 
   async denyCliLogin(): Promise<void> {
@@ -3936,7 +4162,12 @@ class HubUser {
     await this.openOrganizationSection("Daemons");
     const daemon = this.page.getByRole("row").filter({ hasText: displayName });
     await expect(daemon.getByText(displayName, { exact: true })).toBeVisible();
-    await expect(daemon.getByRole("button", { name: `Actions for ${displayName}` })).toHaveCount(0);
+    // A member can read the daemon's activity but not change the daemon.
+    await daemon.getByRole("button", { name: `Actions for ${displayName}` }).click();
+    const actions = this.page.getByRole("menu");
+    await expect(actions.getByRole("menuitem")).toHaveText(["View activity"]);
+    await this.page.keyboard.press("Escape");
+    await expect(actions).toHaveCount(0);
   }
 
   private async expectTenantControlsLocked(destinationOrganization: string): Promise<void> {
@@ -4048,7 +4279,7 @@ class HubUser {
     const actions = this.invitationRow(email).getByRole("button", { name: `Actions for ${email}` });
     await actions.click();
     await this.page.getByRole("menuitem", { name: "Copy link" }).click();
-    await expect(this.page.getByRole("status")).toHaveText("Invitation link copied.");
+    await expect(this.page.getByRole("status")).toHaveText("Invitation link copied");
     return z
       .string()
       .url()
@@ -4086,7 +4317,7 @@ class HubUser {
     const invitation = this.invitationRow(email);
     await invitation.getByRole("button", { name: `Actions for ${email}` }).click();
     await this.page.getByRole("menuitem", { name: "Copy link" }).click();
-    await expect(this.page.getByRole("status")).toHaveText("Invitation link copied.");
+    await expect(this.page.getByRole("status")).toHaveText("Invitation link copied");
     expect(await this.page.evaluate(() => navigator.clipboard.readText())).toBe(invitationLink);
     await expectAccessible(this.page);
   }
@@ -4515,7 +4746,7 @@ class HubUser {
     // The reason is on the page, not in a tooltip: a touch device never hovers, and the lock is
     // useless without the sentence that says what to do about it.
     await expect(this.lockedInviteReason()).toHaveText(
-      `Seat limit reached — ${expected.current} of ${expected.limit} seats are in use. See the Usage page for its limits.`,
+      `Seat limit reached (${expected.current} of ${expected.limit} seats in use) · See the Usage page for its limits`,
     );
     await expect(this.page.getByRole("button", { name: "Invite member" })).toHaveCount(0);
     await expectAccessible(this.page);
@@ -4757,7 +4988,7 @@ class HubUser {
   async expectInviteLockedByPlan(): Promise<void> {
     await this.refreshOrganizationSection("Team");
     await expect(this.lockedInviteReason()).toHaveText(
-      "Inviting members isn't enabled for this organization. See the plans available to this organization.",
+      "Inviting members isn't enabled for this organization · See the plans available to this organization",
     );
     await expect(this.page.getByRole("button", { name: "Invite member" })).toHaveCount(0);
     await expectAccessible(this.page);
@@ -4919,7 +5150,7 @@ class HubUser {
 
   async expectGitHubConnected(): Promise<void> {
     await expect(this.page).toHaveURL(/\/o\/[^/]+\/integrations$/u);
-    await expect(this.page.getByRole("status")).toHaveText("GitHub connected.");
+    await expect(this.page.getByRole("status")).toHaveText("GitHub connected");
   }
 
   /** Back on Integrations with the reason nothing was connected, and nothing connected. */
@@ -4953,7 +5184,7 @@ class HubUser {
     const connectionsUrl = this.page.url();
     await this.page.getByRole("button", { name: "Connect Discord" }).click();
     await expect(this.page).toHaveURL(connectionsUrl);
-    await expect(this.page.getByRole("status")).toHaveText("Discord connected.");
+    await expect(this.page.getByRole("status")).toHaveText("Discord connected");
   }
 
   /**
@@ -5032,9 +5263,9 @@ class HubUser {
     }
     if (provider === "github") await new GitHubConnectFlow(this.page).connect("acme-inc");
     await expect(this.page).toHaveURL(/\/o\/[^/]+\/integrations$/u);
-    await expect(this.page.getByRole("status")).toHaveText(`${name} connected.`);
+    await expect(this.page.getByRole("status")).toHaveText(`${name} connected`);
     await this.chooseOrganization(destinationOrganization);
-    await expect(this.page.getByText(`${name} connected.`)).toHaveCount(0);
+    await expect(this.page.getByText(`${name} connected`)).toHaveCount(0);
   }
 
   private async holdProviderStartBeforeServer(provider: "github" | "discord"): Promise<{
@@ -5115,7 +5346,7 @@ class HubUser {
       {
         account: "acme-inc",
         explanation:
-          "Connected to another organization on this Hub. Disconnect it there to connect it here.",
+          "Connected to another organization on this Hub. Disconnect it there to connect it here",
         connectable: false,
       },
     ]);
@@ -5130,7 +5361,7 @@ class HubUser {
     await this.page.getByRole("button", { name: "Connect Discord" }).click();
     await expect(this.page).toHaveURL(connectionsUrl);
     await this.expectConnectionFailure(
-      "That account is already connected to another organization. Nothing was connected. Disconnect it there, or pick a different one.",
+      "That account is already connected to another organization. Nothing was connected. Disconnect it there, or pick a different one",
     );
     await this.expectNoConnections();
     await this.expectNoProviderIdentity("Acme Guild");
@@ -5169,7 +5400,7 @@ class HubUser {
     await expect(this.page).toHaveURL(/\/o\/[^/]+\/integrations$/u);
     await expect(this.page.getByRole("heading", { name: "Integrations", level: 1 })).toBeVisible();
     await this.expectConnectionFailure(
-      "That connection link had already been used or had expired, so it was refused. Nothing was connected. Start the connection again from this page.",
+      "That connection link had already been used or had expired, so it was refused. Nothing was connected. Start the connection again from this page",
     );
   }
 
@@ -5199,7 +5430,7 @@ class HubUser {
     await expect(this.page).toHaveURL(/\/o\/[^/]+\/integrations$/u);
     await expect(this.page.getByRole("heading", { name: "Integrations", level: 1 })).toBeVisible();
     await this.expectConnectionFailure(
-      "GitHub sent you back to a Hub address this browser isn't signed in to, so nothing was connected. Sign in there, or ask your Hub operator to check the GitHub app's callback and setup URLs, then start the connection again.",
+      "GitHub sent you back to a Hub address this browser isn't signed in to, so nothing was connected. Sign in there, or ask your Hub operator to check the GitHub app's callback and setup URLs, then start the connection again",
     );
   }
 
@@ -5259,7 +5490,7 @@ class HubUser {
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "Revoke connection" }).click();
     await expect(row).toHaveCount(0);
-    await expect(this.page.getByRole("status")).toHaveText(`${provider} disconnected.`);
+    await expect(this.page.getByRole("status")).toHaveText(`${provider} disconnected`);
   }
 
   async proveConnectionDisconnectLocksOrganizationSwitch(
@@ -5309,7 +5540,7 @@ class HubUser {
       await pending.release();
     }
 
-    await expect(this.page.getByRole("status")).toHaveText("GitHub disconnected.");
+    await expect(this.page.getByRole("status")).toHaveText("GitHub disconnected");
     await expect(github).toHaveCount(0);
     await this.chooseOrganization(destinationOrganization);
     await this.openOrganizationSection("Integrations");
@@ -5379,7 +5610,7 @@ class HubUser {
   async expectNotConfiguredConnections(): Promise<void> {
     await this.openOrganizationSection("Integrations");
     await expect(this.page.getByText("No integrations", { exact: true })).toBeVisible();
-    await expect(this.page.getByText(/no provider apps set up yet/u)).toBeVisible();
+    await expect(this.page.getByText(/No provider apps are set up/u)).toBeVisible();
     await expect(this.page.getByRole("button", { name: /Connect|Revoke|Set up the/u })).toHaveCount(
       0,
     );
@@ -5403,7 +5634,7 @@ class HubUser {
     await github.requestFor("acme-inc");
     await expect(this.page).toHaveURL(connectionsUrl);
     await this.expectConnectionFailure(
-      "A GitHub organization owner has to approve this installation. Nothing was connected. Ask an owner to approve the request, then install again.",
+      "A GitHub organization owner has to approve this installation. Nothing was connected. Ask an owner to approve the request, then install again",
     );
   }
 
@@ -5675,6 +5906,8 @@ export interface AppSetupSession {
   restart(): Promise<void>;
   /** Enrolls and connects a daemon into the operator's organization; answers with its slug. */
   connectDaemon(): Promise<string>;
+  /** Enrolls a daemon that never connects, so Daemons lists it as Offline; answers with its slug. */
+  enrollOfflineDaemon(): Promise<string>;
   /** A second, ordinary account on the same instance. Never its operator. */
   openMember(member: Account): Promise<{ page: Page; close(): Promise<void> }>;
   close(): Promise<void>;
@@ -5747,8 +5980,21 @@ function roleLabel(role: "owner" | "admin" | "member"): string {
   return role[0]!.toUpperCase() + role.slice(1);
 }
 
+/** A project as the Paseo daemon lists it. */
+export interface DaemonProjectFixture {
+  projectId: string;
+  projectDisplayName: string;
+  projectCustomName?: string | null;
+  projectRootPath: string;
+  projectKind: "git" | "non_git" | "directory";
+}
+
 class ContractDaemon {
   private readonly createdConfigurations: Record<string, unknown>[] = [];
+  /** Whether each created agent was asked to start as a background agent. */
+  private readonly createdBackgrounds: (boolean | undefined)[] = [];
+  /** Unset for a daemon that predates project listing, which rejects the request. */
+  private projects: readonly DaemonProjectFixture[] | "hold" | undefined;
   readonly daemonId = randomUUID();
   readonly slug: string;
   private readonly credential = randomUUID();
@@ -5805,6 +6051,10 @@ class ContractDaemon {
     });
   }
 
+  async expectCreatedInBackground(background: boolean): Promise<void> {
+    await expect.poll(() => this.createdBackgrounds.at(-1)).toBe(background);
+  }
+
   async expectCreatedConfiguration(expected: Record<string, unknown>): Promise<void> {
     await expect.poll(() => this.createdConfigurations.at(-1)).toMatchObject(expected);
     if (!Object.hasOwn(expected, "modeId")) {
@@ -5857,11 +6107,20 @@ class ContractDaemon {
     this.socket?.close();
   }
 
+  openProjects(projects: readonly DaemonProjectFixture[]): void {
+    this.projects = projects;
+  }
+
+  holdProjects(): void {
+    this.projects = "hold";
+  }
+
   private acceptExecution(data: RawData): void {
     const value: unknown = JSON.parse(readSocketData(data));
     if (
       this.acceptHello(value) ||
       this.acceptProviderRequest(value) ||
+      this.acceptProjectList(value) ||
       this.acceptAgentValidation(value)
     ) {
       return;
@@ -5874,6 +6133,7 @@ class ContractDaemon {
     const request = envelope.data.message;
     if (request.type === "create_agent_request") {
       this.createdConfigurations.push(request.config);
+      this.createdBackgrounds.push(request.background);
       const capability = request.config.mcpServers["hub"];
       if (!capability) throw new Error("Hub execution capability is missing");
       const executionId = new URL(capability.url).pathname.split("/")[2];
@@ -6030,6 +6290,23 @@ class ContractDaemon {
         },
       }),
     );
+    return true;
+  }
+
+  private acceptProjectList(value: unknown): boolean {
+    if (this.projects === undefined) return false;
+    const envelope = z
+      .object({
+        type: z.literal("session"),
+        message: z.object({ type: z.literal("project.list.request"), requestId: z.string() }),
+      })
+      .safeParse(value);
+    if (!envelope.success) return false;
+    if (this.projects === "hold") return true;
+    this.sendAgentResponse("project.list.response", {
+      requestId: envelope.data.message.requestId,
+      projects: this.projects,
+    });
     return true;
   }
 
@@ -6427,6 +6704,7 @@ const ExecutionRequestSchema = z.object({
     z.object({
       type: z.literal("create_agent_request"),
       requestId: z.string(),
+      background: z.boolean().optional(),
       config: z
         .object({
           mcpServers: z.record(

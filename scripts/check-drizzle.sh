@@ -4,7 +4,12 @@ set -eu
 snapshot_directory="$(mktemp -d)"
 trap 'rm -rf "$snapshot_directory"' EXIT
 
-cp -R drizzle "$snapshot_directory/drizzle"
-./node_modules/.bin/drizzle-kit check
-./node_modules/.bin/drizzle-kit generate
-diff -ru "$snapshot_directory/drizzle" drizzle
+# Upstream's journal and this fork's own journal, each checked from its own config.
+for pair in drizzle.config.ts:drizzle drizzle.fork.config.ts:drizzle-fork; do
+  config="${pair%%:*}"
+  out="${pair#*:}"
+  cp -R "$out" "$snapshot_directory/$out"
+  ./node_modules/.bin/drizzle-kit check --config "$config"
+  ./node_modules/.bin/drizzle-kit generate --config "$config"
+  diff -ru "$snapshot_directory/$out" "$out"
+done

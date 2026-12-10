@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { get, type Server as HttpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { Client } from "@modelcontextprotocol/client";
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from "@testcontainers/postgresql";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
@@ -176,7 +176,10 @@ describe.each(["embedded", "postgres"] as const)(
           auth,
           entitlements: composeEntitlements(database, bundle.runtime).service,
           billing: null,
-          daemonConnectionForId: (daemonId) => online.get(daemonId),
+          daemonConnections: {
+            connection: (daemonId) => online.get(daemonId),
+            dispatchableDaemonIds: () => [...online.keys()],
+          },
           close: () => Promise.resolve(),
         }),
       );

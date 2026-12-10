@@ -13,8 +13,8 @@ describe("organization trigger store", () => {
   it("creates and updates one hidden runtime without exposing a project", async () => {
     const database = await enrolledDatabase();
     const store = new OrganizationTriggerStore(database, "org", acceptingAgentValidator());
-    const first = await store.save({ yaml: triggerYaml(true), userId: null });
-    const second = await store.save({
+    const { trigger: first } = await store.save({ yaml: triggerYaml(true), userId: null });
+    const { trigger: second } = await store.save({
       triggerId: first.id,
       yaml: triggerYaml(false),
       userId: null,
@@ -89,6 +89,31 @@ describe("organization trigger store", () => {
     );
   });
 
+  /**
+   * #209: the model picker lists the OpenCode models of the target working directory, so saving
+   * must ask the daemon about that directory, not its global catalog.
+   */
+  it("accepts a model the daemon offers only in the target working directory", async () => {
+    const database = await enrolledDatabase();
+    const store = new OrganizationTriggerStore(
+      database,
+      "org",
+      catalogAgentValidator(
+        { opencode: { models: [], modes: ["build"] } },
+        { "/workspace": { opencode: { models: ["openai/gpt-6.1-sol"], modes: ["build"] } } },
+      ),
+    );
+
+    await store.save({
+      yaml: triggerYaml(true).replace(
+        "agent: { provider: codex, mode: full-access }",
+        "agent: { provider: opencode, model: openai/gpt-6.1-sol, mode: build }",
+      ),
+      userId: null,
+    });
+    assert.equal((await store.list()).length, 1);
+  });
+
   it.each(["pi", "custom-provider"])(
     "accepts daemon provider %s without a mode",
     async (provider) => {
@@ -122,10 +147,10 @@ describe("organization trigger store", () => {
   it("still saves a prompt edit while the daemon is offline when the agent is unchanged", async () => {
     const database = await enrolledDatabase();
     const connected = new OrganizationTriggerStore(database, "org", acceptingAgentValidator());
-    const trigger = await connected.save({ yaml: triggerYaml(true), userId: null });
+    const { trigger } = await connected.save({ yaml: triggerYaml(true), userId: null });
     const offline = new OrganizationTriggerStore(database, "org", disconnectedAgentValidator());
 
-    const edited = await offline.save({
+    const { trigger: edited } = await offline.save({
       triggerId: trigger.id,
       yaml: triggerYaml(true).replace("prompt: Handle it", "prompt: Handle it carefully"),
       userId: null,

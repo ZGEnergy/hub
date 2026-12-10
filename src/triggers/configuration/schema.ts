@@ -4,6 +4,7 @@ import { IntegrationToolGrantsSchema } from "../../integration-tools/grants.js";
 import { ContinuationSchema } from "../continuation.js";
 import { eventDefinition, isEditorEvent } from "./events.js";
 import { AuthoredGitHubAuthoritySchema } from "../../config/github-authority.js";
+import { GitHubAuthorAssociationSchema } from "../github/author-association.js";
 
 type JsonPrimitive = string | number | boolean | null;
 type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -50,6 +51,8 @@ export const TriggerFilterSchema = z
     assignees: z.array(z.string().min(1)).min(1).optional(),
     channels: z.array(z.string().min(1)).optional(),
     from_users: z.array(z.string().min(1)).optional(),
+    /** GitHub repository associations whose holders may invoke the trigger. */
+    author_associations: z.array(GitHubAuthorAssociationSchema).min(1).optional(),
     inputs: z.record(z.string(), InputValueSchema).optional(),
   })
   .strict();
@@ -57,6 +60,7 @@ export const TriggerFilterSchema = z
 export const TriggerEventSchema = z
   .object({
     recurrence: RecurrenceSchema.optional(),
+    max_concurrency: z.number().int().positive().optional(),
     connection: z.string().regex(CONNECTION_SLUG).optional(),
     filters: TriggerFilterSchema.optional(),
   })
@@ -135,32 +139,9 @@ export const TriggerDocumentSchema = z
   .superRefine((trigger, context) => {
     for (const [event, definition] of Object.entries(trigger.on)) {
       if (event === "schedule.tick") {
-        if (
-          definition.recurrence === undefined ||
-          definition.connection !== undefined ||
-          definition.filters !== undefined
-        ) {
-          context.addIssue({
-            code: "custom",
-            path: ["on", event],
-            message: "Schedule requires recurrence and does not accept connection or filters.",
-          });
-        }
-        // A tick supplies no inputs; it runs with the declared defaults.
-        for (const [name, input] of Object.entries(trigger.inputs ?? {})) {
-          if (input.required !== true) continue;
-          context.addIssue({
-            code: "custom",
-            path: ["inputs", name],
-            message: "A trigger with a schedule cannot require an input; give it a default.",
-          });
-        }
-      } else if (definition.recurrence !== undefined) {
-        context.addIssue({
-          code: "custom",
-          path: ["on", event, "recurrence"],
-          message: "Recurrence is only supported for schedule.tick.",
-        });
+        validateSchedule(definition, trigger.inputs, context);
+      } else {
+        rejectScheduleFields(event, definition, context);
       }
       if (event === "webhook.received") validateWebhook(definition, trigger.inputs, context);
       if (!isEditorEvent(event)) continue;
@@ -192,6 +173,54 @@ export const TriggerDocumentSchema = z
   });
 
 export type TriggerDocument = z.infer<typeof TriggerDocumentSchema>;
+
+function validateSchedule(
+  definition: z.infer<typeof TriggerEventSchema>,
+  inputs: TriggerDocument["inputs"],
+  context: z.RefinementCtx,
+): void {
+  if (
+    definition.recurrence === undefined ||
+    definition.connection !== undefined ||
+    definition.filters !== undefined
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["on", "schedule.tick"],
+      message: "Schedule requires recurrence and does not accept connection or filters.",
+    });
+  }
+  // A tick supplies no inputs; it runs with the declared defaults.
+  for (const [name, input] of Object.entries(inputs ?? {})) {
+    if (input.required !== true) continue;
+    context.addIssue({
+      code: "custom",
+      path: ["inputs", name],
+      message: "A trigger with a schedule cannot require an input; give it a default.",
+    });
+  }
+}
+
+function rejectScheduleFields(
+  event: string,
+  definition: z.infer<typeof TriggerEventSchema>,
+  context: z.RefinementCtx,
+): void {
+  if (definition.recurrence !== undefined) {
+    context.addIssue({
+      code: "custom",
+      path: ["on", event, "recurrence"],
+      message: "Recurrence is only supported for schedule.tick.",
+    });
+  }
+  if (definition.max_concurrency !== undefined) {
+    context.addIssue({
+      code: "custom",
+      path: ["on", event, "max_concurrency"],
+      message: "max_concurrency is only supported for schedule.tick.",
+    });
+  }
+}
 
 function validateWebhook(
   definition: z.infer<typeof TriggerEventSchema>,

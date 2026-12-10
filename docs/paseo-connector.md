@@ -10,7 +10,9 @@ See [Evidence](#evidence) for the exact scope and provenance.
 
 The Paseo Agent Connector is a standard remote MCP server, protected by OAuth 2.1, that lets an MCP client
 start and follow coding agents on one machine already enrolled in this Hub. It speaks MCP Streamable HTTP:
-POST requests with JSON responses. GET and DELETE answer `405`; there is no server-sent event stream.
+POST only, stateless. Each request is answered in its own response: 2026-07-28 clients directly, and
+2025-era clients that open with `initialize` as a single server-sent event through the SDK's stateless
+fallback. GET and DELETE answer `405`; there is no long-lived event stream.
 
 Each OAuth connection is bound to one enrolled daemon and one working directory, both chosen by the user
 during linking. The connector only sees agents it started itself through that connection. Other Paseo
@@ -322,7 +324,7 @@ appear in it.
 - **One discovery location.** Protected-resource metadata is served only at the path-suffixed URL, and the
   `401` challenge points to it. A client that only probes the root `/.well-known/oauth-protected-resource`
   and ignores the challenge finds nothing.
-- **No event stream.** POST with JSON responses only. GET and DELETE answer `405`, which the MCP Streamable
+- **No event stream.** POST only; each answer arrives in the response to its own request. GET and DELETE answer `405`, which the MCP Streamable
   HTTP specification allows. The connector sends no server-initiated notifications; clients poll with
   `get_agent`.
 - **Metadata understates or overstates some auth methods.** `revocation_endpoint_auth_methods_supported`

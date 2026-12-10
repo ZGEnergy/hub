@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { readMigrationFiles } from "drizzle-orm/migrator";
 import { describe, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -79,4 +80,18 @@ describe("database migrations", () => {
     assert.match(migration, /WHERE EXISTS \(SELECT 1 FROM "user"\)/u);
     assert.match(migration, /DELETE FROM "organization_connection_attempts"/u);
   });
+
+  it.each(["drizzle", "drizzle-fork"])(
+    "orders %s journal timestamps so an upgraded database never skips a migration",
+    (folder) => {
+      // Both migrators skip any migration whose timestamp is not later than the newest one
+      // already applied, so a later journal entry with an earlier timestamp is silently lost.
+      const migrations = readMigrationFiles({ migrationsFolder: join(here, "../..", folder) });
+      const outOfOrder = migrations.flatMap((migration, index) =>
+        index > 0 && migration.folderMillis <= migrations[index - 1]!.folderMillis ? [index] : [],
+      );
+
+      assert.deepEqual(outOfOrder, []);
+    },
+  );
 });

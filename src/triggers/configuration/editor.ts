@@ -17,12 +17,19 @@ import {
 import { IDENTIFIER, TriggerDocumentSchema, type TriggerDocument } from "./schema.js";
 
 import {
+  defaultAudience,
   eventDefinition,
   isEditorEvent,
   type EditorEvent,
   type QualifierValues,
   type QualifierKey,
+  type TriggerAudience,
 } from "./events.js";
+import {
+  CONTRIBUTOR_ASSOCIATIONS,
+  MEMBER_ASSOCIATIONS,
+  type GitHubAuthorAssociation,
+} from "../github/author-association.js";
 
 export interface IntegrationToolFormValue {
   connection: string;
@@ -35,6 +42,8 @@ export interface TriggerFormValue {
   enabled: boolean;
   event: EditorEvent;
   connection: string;
+  audience: TriggerAudience;
+  /** The comma-separated people a `specific` audience names; empty for every other audience. */
   allowedUsers: string;
   qualifiers: QualifierValues;
   recurrence?: Recurrence;
@@ -48,6 +57,11 @@ export interface TriggerFormValue {
   continuationKey: string;
   maxRuntime: string;
   idleTimeout: string;
+  /** The agent is created hidden from Paseo's sidebar and notifications. */
+  background: boolean;
+  /** Paseo archives the agent once the run finishes. */
+  autoArchive: boolean;
+  githubEnabled?: boolean;
   githubConnection: string;
   githubRepositories: string;
   githubPermissions: string;
@@ -69,26 +83,85 @@ export function projectTriggerForm(yaml: string): TriggerFormProjection {
   const trigger = parsed.data;
   const events = Object.entries(trigger.on);
   if (events.length !== 1) {
-    return { status: "yaml_only", reason: "The form supports exactly one event." };
+    return { status: "yaml_only", reason: "The form supports exactly one event" };
   }
   const [event, definition] = events[0]!;
   if (!isEditorEvent(event)) {
-    return { status: "yaml_only", reason: `The form does not support the ${event} event.` };
+    return { status: "yaml_only", reason: `The form does not support the ${event} event` };
   }
   if ("choices" in trigger.run.agent) {
-    return { status: "yaml_only", reason: "Agent choices can only be edited in YAML." };
+    return { status: "yaml_only", reason: "Agent choices can only be edited in YAML" };
   }
   if (trigger.run.tools !== undefined && integrationToolsUseYamlReferences(parsed.document)) {
     return {
       status: "yaml_only",
       reason:
-        "Edit this trigger in YAML because its integration tool grants use anchors or aliases.",
+        "Edit this trigger in YAML because its integration tool grants use anchors or aliases",
     };
   }
+  if (visibilityUsesYamlReferences(parsed.document)) {
+    return {
+      status: "yaml_only",
+      reason:
+        "Edit this trigger in YAML because its background or auto-archive setting uses anchors or aliases",
+    };
+  }
+  const audience = readAudience(event, definition.filters);
+  if ("reason" in audience) return { status: "yaml_only", reason: audience.reason };
   return {
     status: "editable",
-    value: toFormValue(trigger, event, definition, trigger.run.agent),
+    value: toFormValue(trigger, event, definition, trigger.run.agent, audience),
   };
+}
+
+type FormAudience = Pick<TriggerFormValue, "audience" | "allowedUsers">;
+
+const ASSOCIATION_AUDIENCES: readonly {
+  audience: TriggerAudience;
+  associations: readonly GitHubAuthorAssociation[];
+}[] = [
+  { audience: "members", associations: MEMBER_ASSOCIATIONS },
+  { audience: "contributors", associations: CONTRIBUTOR_ASSOCIATIONS },
+];
+
+/** The audience a document's filters amount to, or why the form has no control for it. */
+function readAudience(
+  event: EditorEvent,
+  filters: TriggerDocument["on"][string]["filters"],
+): FormAudience | { reason: string } {
+  const associations = filters?.author_associations;
+  const named = filters?.from_users;
+  if (associations === undefined) {
+    return named === undefined || (named.length === 1 && named[0] === "*")
+      ? { audience: "everyone", allowedUsers: "" }
+      : { audience: "specific", allowedUsers: named.join(", ") };
+  }
+  if (named !== undefined) {
+    return {
+      reason: "Edit this trigger in YAML because it combines named users with author associations",
+    };
+  }
+  const preset = ASSOCIATION_AUDIENCES.find(
+    (candidate) =>
+      candidate.associations.length === new Set(associations).size &&
+      candidate.associations.every((association) => associations.includes(association)),
+  );
+  if (preset === undefined || !eventDefinition(event).audiences.includes(preset.audience)) {
+    return {
+      reason: "Edit this trigger in YAML because its author associations are a custom list",
+    };
+  }
+  return { audience: preset.audience, allowedUsers: "" };
+}
+
+/** The two filters an audience owns. A key it does not use is absent, never empty. */
+function authoredAudience(value: TriggerFormValue): {
+  from_users?: string[];
+  author_associations?: GitHubAuthorAssociation[];
+} {
+  const preset = ASSOCIATION_AUDIENCES.find((candidate) => candidate.audience === value.audience);
+  if (preset !== undefined) return { author_associations: [...preset.associations] };
+  return { from_users: value.audience === "specific" ? commaSeparated(value.allowedUsers) : ["*"] };
 }
 
 function toFormValue(
@@ -96,13 +169,14 @@ function toFormValue(
   event: EditorEvent,
   definition: TriggerDocument["on"][string],
   agent: Extract<TriggerDocument["run"]["agent"], { provider: string }>,
+  audience: FormAudience,
 ): TriggerFormValue {
   return {
     name: trigger.name,
     enabled: trigger.enabled,
     event,
     connection: definition.connection ?? "",
-    allowedUsers: definition.filters?.from_users?.join(", ") ?? "*",
+    ...audience,
     qualifiers: readQualifiers(event, definition.filters),
     recurrence: definition.recurrence ?? DEFAULT_RECURRENCE,
     daemon: trigger.run.target.daemon,
@@ -115,6 +189,8 @@ function toFormValue(
     continuationKey: trigger.run.continuation.mode === "key" ? trigger.run.continuation.key : "",
     maxRuntime: trigger.run.max_runtime,
     idleTimeout: trigger.run.idle_timeout,
+    background: trigger.run.background,
+    autoArchive: trigger.run.auto_archive,
     githubConnection: trigger.run.github?.connection ?? "",
     githubRepositories: trigger.run.github?.repositories?.join(", ") ?? "",
     githubPermissions:
@@ -155,9 +231,16 @@ export function patchTriggerYaml(yaml: string, value: TriggerFormValue): string 
   if (eventDefinition(value.event).origin === "hub") {
     deleteIfPresent(document, ["on", value.event, "connection"]);
     deleteIfPresent(document, ["on", value.event, "filters", "from_users"]);
+    deleteIfPresent(document, ["on", value.event, "filters", "author_associations"]);
   } else {
     setIfChanged(document, ["on", value.event, "connection"], value.connection);
-    setIfChanged(document, ["on", value.event, "filters", "from_users"], users(value.allowedUsers));
+    const audience = authoredAudience(value);
+    setOptional(document, ["on", value.event, "filters", "from_users"], audience.from_users);
+    setOptional(
+      document,
+      ["on", value.event, "filters", "author_associations"],
+      audience.author_associations,
+    );
   }
 
   setOptional(
@@ -165,6 +248,8 @@ export function patchTriggerYaml(yaml: string, value: TriggerFormValue): string 
     ["on", value.event, "recurrence"],
     value.event === "schedule.tick" ? (value.recurrence ?? DEFAULT_RECURRENCE) : undefined,
   );
+  if (value.event !== "schedule.tick")
+    deleteIfPresent(document, ["on", value.event, "max_concurrency"]);
   if (value.event === "schedule.tick" || value.event === "webhook.received")
     deleteIfPresent(document, ["on", value.event, "filters"]);
   const qualifiers = authoredQualifiers(value);
@@ -192,6 +277,12 @@ export function patchTriggerYaml(yaml: string, value: TriggerFormValue): string 
   setIfChanged(document, ["run", "continuation"], formContinuation(value));
   setIfChanged(document, ["run", "max_runtime"], value.maxRuntime.trim());
   setIfChanged(document, ["run", "idle_timeout"], value.idleTimeout.trim());
+  // Written only when the reader changed them, so a document that leaves them to their defaults
+  // keeps leaving them there.
+  if (value.background !== projection.value.background)
+    document.setIn(["run", "background"], value.background);
+  if (value.autoArchive !== projection.value.autoArchive)
+    document.setIn(["run", "auto_archive"], value.autoArchive);
   setOptional(document, ["run", "github"], githubAuthority(value));
   patchIntegrationToolGrants(document, projection.value, value);
   setIfChanged(document, ["run", "prompt"], value.prompt);
@@ -228,7 +319,7 @@ export function mergeTriggerForm(yaml: string, value: TriggerFormValue): Trigger
 function incompleteReason(cause: unknown): string {
   return cause instanceof Error && cause.message.trim() !== ""
     ? cause.message
-    : "The trigger is invalid.";
+    : "The trigger is invalid";
 }
 
 export function createTriggerYaml(value: TriggerFormValue): string {
@@ -257,6 +348,8 @@ export function createTriggerYaml(value: TriggerFormValue): string {
         continuation: formContinuation(value),
         max_runtime: value.maxRuntime.trim(),
         idle_timeout: value.idleTimeout.trim(),
+        ...(value.background ? { background: true } : {}),
+        ...(value.autoArchive ? {} : { auto_archive: false }),
         ...(github === undefined ? {} : { github }),
         ...(tools === undefined ? {} : { tools }),
         prompt: value.prompt,
@@ -272,14 +365,20 @@ function formEventDefinition(value: TriggerFormValue): TriggerDocument["on"][str
   if (eventDefinition(value.event).origin === "hub") return {};
   return {
     connection: value.connection,
-    filters: { from_users: users(value.allowedUsers), ...authoredQualifiers(value) },
+    filters: { ...authoredAudience(value), ...authoredQualifiers(value) },
   };
 }
 
 function workingDirectoryErrors(value: TriggerFormValue): TriggerFieldErrors {
-  const cwd = value.cwd.trim();
-  if (cwd.length === 0) return { cwd: "Working directory is required." };
-  return cwd.startsWith("/") ? {} : { cwd: "Working directory must be an absolute path." };
+  const error = workingDirectoryError(value.cwd);
+  return error === undefined ? {} : { cwd: error };
+}
+
+/** What is wrong with a working directory, or `undefined` when a run can start in it. */
+export function workingDirectoryError(cwd: string): string | undefined {
+  const directory = cwd.trim();
+  if (directory.length === 0) return "Working directory is required";
+  return directory.startsWith("/") ? undefined : "Working directory must be an absolute path";
 }
 
 function recurrenceErrors(value: TriggerFormValue): TriggerFieldErrors {
@@ -308,11 +407,11 @@ function parsePermissions(value: string): Record<string, "read" | "write" | "adm
   try {
     parsed = JSON.parse(value);
   } catch {
-    throw new Error("GitHub permissions must be valid JSON.");
+    throw new Error("GitHub permissions must be valid JSON");
   }
   const permissions = GitHubPermissionsSchema.safeParse(parsed);
   if (!permissions.success) {
-    throw new Error('GitHub permissions map a scope to "read", "write", or "admin".');
+    throw new Error('GitHub permissions map a scope to "read", "write", or "admin"');
   }
   return permissions.data;
 }
@@ -323,7 +422,7 @@ function authoredIntegrationToolGrants(value: TriggerFormValue) {
       provider,
     ): [IntegrationProvider, NonNullable<IntegrationToolGrants[IntegrationProvider]>][] => {
       const grant = value.tools[provider];
-      return grant === undefined || grant.connection === ""
+      return grant === undefined
         ? []
         : [[provider, { ...grant, channels: commaSeparated(grant.channels) }]];
     },
@@ -379,6 +478,25 @@ function integrationToolsUseYamlReferences(document: Document): boolean {
   return usesReferences;
 }
 
+/**
+ * The form writes `run.background` and `run.auto_archive` in place. Writing an anchored node
+ * would also change every alias that reads it, so a linked pair stays in YAML.
+ */
+function visibilityUsesYamlReferences(document: Document): boolean {
+  return [
+    ["run", "background"],
+    ["run", "auto_archive"],
+  ].some((path) => {
+    const node = document.getIn(path, true);
+    return isNode(node) && (isAlias(node) || node.anchor !== undefined);
+  });
+}
+
+const INTEGRATION_TOOL_LABELS: Record<IntegrationProvider, string> = {
+  slack: "Slack",
+  discord: "Discord",
+};
+
 function integrationToolErrors(value: TriggerFormValue): TriggerFieldErrors {
   const grants = IntegrationToolGrantsSchema.optional().safeParse(
     authoredIntegrationToolGrants(value),
@@ -386,7 +504,15 @@ function integrationToolErrors(value: TriggerFormValue): TriggerFieldErrors {
   if (grants.success) return {};
   return Object.fromEntries(
     grants.error.issues.map(({ path, message }) => {
+      const [provider, field] = path;
       const key = "tools." + path.slice(0, 2).join(".");
+      if (
+        field === "connection" &&
+        (provider === "slack" || provider === "discord") &&
+        (value.tools[provider]?.connection ?? "").trim() === ""
+      ) {
+        return [key, `Choose a ${INTEGRATION_TOOL_LABELS[provider]} connection`];
+      }
       return [key, message];
     }),
   );
@@ -410,40 +536,53 @@ export type TriggerFieldErrors = Partial<
  * `mergeTriggerForm` reports when the document cannot be written at all. Insertion order is the
  * order the fields appear on screen, so "the first problem" is the topmost one.
  */
+function githubAccessErrors(value: TriggerFormValue): TriggerFieldErrors {
+  const githubActive = value.githubEnabled ?? value.githubConnection.trim().length !== 0;
+  if (!githubActive) return {};
+  const errors: TriggerFieldErrors = {};
+  if (value.githubConnection.trim().length === 0) {
+    errors.githubConnection = "Choose a GitHub connection";
+  }
+  const permissions = refused(() => parsePermissions(value.githubPermissions));
+  if (permissions !== undefined) errors.githubPermissions = permissions;
+  return errors;
+}
+
 function triggerFormDocumentErrors(value: TriggerFormValue): TriggerFieldErrors {
   const errors: TriggerFieldErrors = {};
   const name = value.name.trim();
-  if (name.length === 0) errors.name = "Trigger name is required.";
+  if (name.length === 0) errors.name = "Trigger name is required";
   else if (!IDENTIFIER.test(name)) {
-    errors.name = "Use lowercase letters, digits, and hyphens, starting with a letter.";
+    errors.name = "Use lowercase letters, digits, and hyphens, starting with a letter";
   }
   if (eventDefinition(value.event).origin === "provider") {
-    if (value.connection.trim().length === 0) errors.connection = "Connection is required.";
-    if (value.allowedUsers.trim().length === 0) {
-      errors.allowedUsers = "Name at least one user ID, or let everyone trigger it.";
+    if (value.connection.trim().length === 0) errors.connection = "Connection is required";
+    if (value.audience === "specific" && commaSeparated(value.allowedUsers).length === 0) {
+      errors.allowedUsers = "Name at least one person";
     }
   }
   for (const qualifier of eventDefinition(value.event).qualifiers) {
     const selection = value.qualifiers[qualifier.key];
     if (qualifier.required && (selection === undefined || selection.trim().length === 0)) {
-      errors[`qualifiers.${qualifier.key}`] = `${qualifier.label} is required.`;
+      errors[`qualifiers.${qualifier.key}`] = `${qualifier.label} is required`;
     }
   }
   Object.assign(errors, recurrenceErrors(value));
-  if (value.daemon.trim().length === 0) errors.daemon = "Daemon is required.";
+  if (value.daemon.trim().length === 0) errors.daemon = "Daemon is required";
   Object.assign(errors, workingDirectoryErrors(value));
-  if (value.maxRuntime.trim().length === 0) errors.maxRuntime = "Maximum runtime is required.";
-  if (value.idleTimeout.trim().length === 0) errors.idleTimeout = "Idle timeout is required.";
+  if (value.maxRuntime.trim().length === 0) errors.maxRuntime = "Maximum runtime is required";
+  if (value.idleTimeout.trim().length === 0) errors.idleTimeout = "Idle timeout is required";
   const agent = refused(() => splitAgentId(value.agent));
   if (agent !== undefined) errors.agent = agent;
   const options = refused(() => parseProviderOptions(value.providerOptions));
   if (options !== undefined) errors.providerOptions = options;
-  if (value.githubConnection.trim().length !== 0) {
-    const permissions = refused(() => parsePermissions(value.githubPermissions));
-    if (permissions !== undefined) errors.githubPermissions = permissions;
-  }
-  Object.assign(errors, integrationToolErrors(value), continuationErrors(value));
-  if (value.prompt.trim().length === 0) errors.prompt = "Instructions are required.";
+  Object.assign(
+    errors,
+    githubAccessErrors(value),
+    integrationToolErrors(value),
+    continuationErrors(value),
+  );
+  if (value.prompt.trim().length === 0) errors.prompt = "Instructions are required";
   return errors;
 }
 
@@ -454,13 +593,13 @@ export function triggerFormErrors(
 ): TriggerFieldErrors {
   const errors = triggerFormDocumentErrors(value);
   if (errors.agent === undefined && splitAgentId(value.agent).model === undefined) {
-    errors.agent = "Choose a provider and model.";
+    errors.agent = "Choose a provider and model";
   }
   if (value.mode.trim().length === 0) {
     if (modes === undefined) {
-      errors.mode = "Load execution modes from the selected daemon or save as YAML.";
+      errors.mode = "Load execution modes from the selected daemon or save as YAML";
     } else if (modes.length > 0) {
-      errors.mode = "Execution mode is required.";
+      errors.mode = "Execution mode is required";
     }
   }
   return errors;
@@ -487,10 +626,10 @@ export function parseProviderOptions(value: string): Record<string, unknown> | u
   try {
     parsed = JSON.parse(value);
   } catch {
-    throw new Error("Provider options must be valid JSON.");
+    throw new Error("Provider options must be valid JSON");
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error("Provider options must be a JSON object.");
+    throw new Error("Provider options must be a JSON object");
   }
   return ProviderOptionsSchema.parse(parsed);
 }
@@ -503,13 +642,13 @@ export function splitAgentId(value: string): { provider: string; model?: string 
   const normalized = value.trim();
   const separator = normalized.indexOf("/");
   if (separator < 0) {
-    if (normalized.length === 0) throw new Error("Agent is required.");
+    if (normalized.length === 0) throw new Error("Agent is required");
     return { provider: normalized };
   }
   const provider = normalized.slice(0, separator).trim();
   const model = normalized.slice(separator + 1).trim();
   if (provider.length === 0 || model.length === 0) {
-    throw new Error("Agent must look like provider/model.");
+    throw new Error("Agent must look like provider/model");
   }
   return { provider, model };
 }
@@ -550,11 +689,6 @@ function sameFormValue(left: TriggerFormValue, right: TriggerFormValue): boolean
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function users(value: string): string[] {
-  const values = commaSeparated(value);
-  return values.length === 0 ? ["*"] : values;
-}
-
 function commaSeparated(value: string): string[] {
   return value
     .split(",")
@@ -585,7 +719,29 @@ export function changeTriggerEvent(value: TriggerFormValue, event: EditorEvent):
       }
     }
   }
-  return { ...value, event, qualifiers, connection: sameProvider ? value.connection : "" };
+  return {
+    ...value,
+    event,
+    qualifiers,
+    connection: sameProvider ? value.connection : "",
+    ...nextAudience(value, event, sameProvider),
+  };
+}
+
+/**
+ * An audience nobody chose follows the event to its own default. One that was chosen is kept
+ * wherever the next event offers it, except across providers, where the names mean nothing.
+ */
+function nextAudience(
+  value: TriggerFormValue,
+  event: EditorEvent,
+  sameProvider: boolean,
+): FormAudience {
+  const chosen = value.audience !== defaultAudience(value.event);
+  if (sameProvider && chosen && eventDefinition(event).audiences.includes(value.audience)) {
+    return { audience: value.audience, allowedUsers: value.allowedUsers };
+  }
+  return { audience: defaultAudience(event), allowedUsers: "" };
 }
 
 function readQualifiers(
@@ -620,7 +776,7 @@ function formContinuation(value: TriggerFormValue) {
 function continuationErrors(value: TriggerFormValue): TriggerFieldErrors {
   return refused(() => formContinuation(value)) === undefined
     ? {}
-    : { continuationKey: "Enter a continuation key or expression." };
+    : { continuationKey: "Enter a continuation key or expression" };
 }
 
 /**

@@ -6,7 +6,7 @@ import type { ConnectionResolver } from "./config/connections.js";
 import type { Database } from "./db/types.js";
 import { resolveRouteTenant } from "./projects/access.js";
 import { capabilitiesFor } from "./auth/organization-policy.js";
-import type { DaemonDispatchLifecycleOptions } from "./daemons/lifecycle.js";
+import type { DaemonConnections } from "./daemons/index.js";
 import type { EntitlementsService } from "./entitlements/service.js";
 import { OperatorConsole } from "./operator/console.js";
 import { UsageDashboard } from "./usage/dashboard.js";
@@ -29,7 +29,8 @@ import { ProjectDashboard } from "./projects/dashboard.js";
 import { CompositionResources } from "./composition-resources.js";
 import { TriggerDashboard } from "./triggers/dashboard.js";
 import type { ProviderApplications } from "./provider-applications/index.js";
-import { DaemonProviderCatalog } from "./daemons/provider-catalog.js";
+import { DaemonCatalog } from "./daemons/catalog.js";
+import { ActivityDashboard } from "./activity/index.js";
 import { HomeDashboard } from "./home/dashboard.js";
 import { createConnectorService } from "./paseo-connector/service.js";
 import type { ProviderConnectionRegistration } from "./providers/registration.js";
@@ -46,7 +47,7 @@ export interface ApplicationCompositionOptions {
   publicBaseUrl?: string;
   completionTokenSecret?: string;
   testTriggerRoutes?: boolean;
-  daemonConnectionForId?: DaemonDispatchLifecycleOptions["connectionForDaemon"];
+  daemonConnections?: DaemonConnections;
   close(): Promise<void>;
 }
 
@@ -117,9 +118,9 @@ async function createOwnedApplicationRuntime(
       : { completionTokenSecret: options.completionTokenSecret }),
     outputRegistry,
     integrationTools,
-    ...(options.daemonConnectionForId === undefined
+    ...(options.daemonConnections === undefined
       ? {}
-      : { daemonConnectionForId: options.daemonConnectionForId }),
+      : { daemonConnections: options.daemonConnections }),
   });
   ownership.own(() => application.hub.stop());
   await application.hub.start(registrations.flatMap((registration) => registration.sources));
@@ -144,8 +145,9 @@ async function createOwnedApplicationRuntime(
         ? null
         : new ProjectDashboard(options.database, options.auth),
     triggerDashboard: triggerDashboardFor(options, application.hub),
-    daemonProviderCatalog: daemonProviderCatalogFor(options, application.hub),
+    daemonCatalog: daemonCatalogFor(options, application.hub),
     homeDashboard: homeDashboardFor(options, connections),
+    activityDashboard: activityDashboardFor(options),
     ...entitlementSurfaces(options),
     testTriggerRoutes: options.testTriggerRoutes ?? false,
     paseoConnector: paseoConnectorFor(options, application.hub),
@@ -359,6 +361,11 @@ function triggerDashboardFor(
       );
 }
 
+function activityDashboardFor(options: ApplicationCompositionOptions): ActivityDashboard | null {
+  if (options.database === null || options.auth === null) return null;
+  return new ActivityDashboard(options.database, options.auth);
+}
+
 function homeDashboardFor(
   options: ApplicationCompositionOptions,
   connections: ReadonlyMap<string, ProviderConnectionRegistration>,
@@ -379,12 +386,12 @@ function isConfigured(status: unknown): boolean {
   );
 }
 
-function daemonProviderCatalogFor(
+function daemonCatalogFor(
   options: ApplicationCompositionOptions,
   hub: import("./app.js").HubRuntime,
-): DaemonProviderCatalog | null {
+): DaemonCatalog | null {
   if (options.database === null || options.auth === null) return null;
-  return new DaemonProviderCatalog(options.database, options.auth, (daemonId) =>
+  return new DaemonCatalog(options.database, options.auth, (daemonId) =>
     hub.connectionForDaemon(daemonId),
   );
 }
