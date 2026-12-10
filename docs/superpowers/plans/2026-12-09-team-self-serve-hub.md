@@ -131,10 +131,16 @@ database. A separate journal and tracking table remove that ordering problem.
       PASEO_HUB_VERSION in .env". `scripts/release-metadata.mjs v0.12.0-zge.1` yields `prerelease=true`
       and the single tag `ghcr.io/zgenergy/hub:0.12.0-zge.1`. `release:check` passed. The README
       link to `docs/team-setup.md` waits for Task 4.
-- [ ] **Step 4b (Joe's go-ahead):** Push `fork-image`, open a PR, and merge it once CI passes.
-- [ ] **Step 5 (Joe's go-ahead):** Push tag `v0.12.0-zge.1`. The Release workflow publishes
-      `ghcr.io/zgenergy/hub:0.12.0-zge.1`; a prerelease doesn't move `latest`. Then choose:
-      make the GHCR package public, or document `docker login ghcr.io` for teammates.
+- [x] **Step 4b (2026-12-09):** [PR #4](https://github.com/ZGEnergy/hub/pull/4) passed all 9 CI
+      checks and was merged as `d62b7dc`.
+- [x] **Step 5 (2026-12-09):** Tag `v0.12.0-zge.1` was pushed on `d62b7dc`. The Release workflow
+      (run `48447697808`) succeeded and created the
+      [GitHub prerelease](https://github.com/ZGEnergy/hub/releases/tag/v0.12.0-zge.1). Joe chose a
+      public image.
+- [ ] **Step 6 (Joe, in GitHub):** Make the `hub` container package public: ZGEnergy packages →
+      `hub` → Package settings → Change visibility. Then confirm an anonymous pull works:
+      `docker logout ghcr.io; docker pull ghcr.io/zgenergy/hub:0.12.0-zge.1`. On 2026-12-09 an
+      anonymous manifest request returned HTTP 403, meaning the package is still private.
 
 ### Task 3: Email-domain sign-up (dropped)
 
